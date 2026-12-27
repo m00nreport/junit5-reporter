@@ -207,13 +207,13 @@ An attribute follows the same priority order as every other setting. In CI the e
 easy way: what stands behind `M00N_ATTRIBUTE_`, in lower case, is the name of the attribute.
 
 ```bash
-M00N_ATTRIBUTE_BRANCH="$GITHUB_REF_NAME" M00N_ATTRIBUTE_TRIGGERED_BY="$GITHUB_ACTOR" ./gradlew test
+M00N_ATTRIBUTE_BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" M00N_ATTRIBUTE_TRIGGERED_BY="$GITHUB_ACTOR" ./gradlew test
 ```
 
 A value may also name an environment variable of your own:
 
 ```properties
-m00n.attribute.branch=${env.GITHUB_REF_NAME}
+m00n.attribute.build_number=${env.GITHUB_RUN_NUMBER}
 ```
 
 If that variable is unset or empty, the attribute is left out rather than sent as literal text.
