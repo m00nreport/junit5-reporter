@@ -30,8 +30,8 @@ anywhere works unchanged.
 
 ## Requirements
 
-Java 17 or newer; CI runs the suite on 17 and 21. JUnit Jupiter 5.11 or newer, with
-`junit-platform-launcher` on the test runtime classpath.
+Java 17 or newer; CI runs the suite on 17, 21 and 25. JUnit Jupiter 5.11 or newer, JUnit 6 included,
+with `junit-platform-launcher` on the test runtime classpath.
 
 An SLF4J binding on the test classpath. The reporter ships `slf4j-api` only. Without a binding every
 diagnostic it emits is discarded, including the line saying it is disabled, so a misconfigured run
@@ -50,14 +50,14 @@ repositories {
 }
 
 dependencies {
-    testImplementation("com.m00nreport:m00n-junit-reporter:1.5.1")
+    testImplementation("com.m00nreport:m00n-junit-reporter:1.7.0")
 
     testImplementation(platform("org.junit:junit-bom:5.11.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 
     // Any SLF4J binding. Without one the reporter logs nothing at all.
-    testRuntimeOnly("ch.qos.logback:logback-classic:1.5.12")
+    testRuntimeOnly("ch.qos.logback:logback-classic:1.5.38")
 
     // Only for @RetryingTest
     testImplementation("org.junit-pioneer:junit-pioneer:2.3.0")
@@ -99,7 +99,7 @@ tasks.test {
     <dependency>
         <groupId>com.m00nreport</groupId>
         <artifactId>m00n-junit-reporter</artifactId>
-        <version>1.5.1</version>
+        <version>1.7.0</version>
         <scope>test</scope>
     </dependency>
 
@@ -114,7 +114,7 @@ tasks.test {
     <dependency>
         <groupId>ch.qos.logback</groupId>
         <artifactId>logback-classic</artifactId>
-        <version>1.5.12</version>
+        <version>1.5.38</version>
         <scope>test</scope>
     </dependency>
 
@@ -190,7 +190,7 @@ working directory.
 | `m00n.debug` | `M00N_DEBUG` | `false` | Logs request bodies and responses at DEBUG level. |
 | `m00n.timeout` | `M00N_TIMEOUT` | `30000` | HTTP timeout in ms. An unparseable value falls back to the default. |
 | `m00n.maxRetries` | `M00N_MAX_RETRIES` | `3` | Total attempts per request, not retries on top of a first try. `3` means three tries; `0` and `1` both mean one try and no retry. Backoff doubles from 1s, capped at 5s. |
-| `m00n.attribute.<name>` | none | none | Custom metadata on the run. Read from `m00n.properties` only, see below. |
+| `m00n.attribute.<name>` | `M00N_ATTRIBUTE_<NAME>` | none | Custom metadata on the run, see below. |
 
 ### Attributes
 
@@ -203,16 +203,20 @@ m00n.attribute.environment=staging
 m00n.attribute.browser=chromium
 ```
 
-Attributes are the one setting that does not follow the priority order above. In 1.5.1 they are read
-from `m00n.properties` and nowhere else, and the value is used exactly as written. A `-D` property
-does not set one, an environment variable does not set one, and a `${env.VAR}` placeholder is not
-substituted: it reaches the server as that literal text and shows up on the launch card.
-
-To get CI values onto a run on 1.5.1, use the two settings that do read the environment:
+An attribute follows the same priority order as every other setting. In CI the environment is the
+easy way: what stands behind `M00N_ATTRIBUTE_`, in lower case, is the name of the attribute.
 
 ```bash
-M00N_LAUNCH="$GITHUB_REF_NAME #$GITHUB_RUN_NUMBER" M00N_TAGS="ci,$GITHUB_REF_NAME" ./gradlew test
+M00N_ATTRIBUTE_BRANCH="$GITHUB_REF_NAME" M00N_ATTRIBUTE_TRIGGERED_BY="$GITHUB_ACTOR" ./gradlew test
 ```
+
+A value may also name an environment variable of your own:
+
+```properties
+m00n.attribute.branch=${env.GITHUB_REF_NAME}
+```
+
+If that variable is unset or empty, the attribute is left out rather than sent as literal text.
 
 ## Steps
 
@@ -382,18 +386,20 @@ Retries come from JUnit Pioneer's `@RetryingTest`. Each attempt is reported sepa
 that fails and then passes is marked flaky.
 
 ```java
+import org.junit.jupiter.api.DisplayName;
 import org.junitpioneer.jupiter.RetryingTest;
 
-@RetryingTest(maxAttempts = 3, name = "Flaky API call - Attempt {index}")
+@RetryingTest(3)
+@DisplayName("Flaky API call")
 void flakyApiTest() {
     assertEquals(200, callUnstableApi().status());
 }
 ```
 
-The `name` is load-bearing on 1.5.1. Attempts are recognised by matching `Attempt <number>` in the
-display name, and Pioneer's default names invocations `[1]` and `[2]`, which the reporter cannot tell
-apart from `@ParameterizedTest` invocations. Without `Attempt {index}` in the name the attempts are
-reported as separate tests rather than as retries of one.
+Leave the `name` of `@RetryingTest` alone, or keep `Attempt {index}` in it, as in
+`"Flaky API call - Attempt {index}"`. The reporter removes that part from the title. With any other
+`name` that contains the index every attempt has a title of its own, and is listed as a separate test
+instead of a retry.
 
 The reporter's own `@Retry` annotation is deprecated and has no effect. Do not use it.
 
@@ -441,27 +447,19 @@ without a binding on the test classpath.
 | Message | Cause |
 |---|---|
 | `[M00NReporter] Disabled - no serverUrl or apiKey configured` | One of the two required settings did not resolve. In CI this is most often a forked pull request, where the secret expands to an empty string. |
-| `[M00NReporter] Server unavailable at {}. Reporter disabled.` | 1.5.1 probes `GET {serverUrl}/` before starting a run and gives up entirely if that is not 2xx. A self-hosted deployment that does not answer 200 on `/` loses reporting even though its ingest endpoints work. |
-| `[M00NReporter] Failed to start run: Permanent error: INVALID_API_KEY` | The key was rejected. `API_KEY_REQUIRED` and `PROJECT_NOT_FOUND` arrive in the same shape, sometimes with the server's own message appended after a hyphen. None of the three is retried. |
+| `[M00NReporter] Failed to start run: ... did not answer a liveness probe either ...` | Nothing answers at `serverUrl`. Check the address, and that the machine running the tests can reach it. |
+| `[M00NReporter] Failed to start run: Permanent error: INVALID_API_KEY` | The key was rejected. `API_KEY_REQUIRED`, `INVALID_API_KEY_FORMAT` and `SUBSCRIPTION_INACTIVE` arrive in the same shape. None of them is retried. |
+| `[M00NReporter] Reporting disabled for the rest of this run ({}). Tests continue regardless.` | One of the four errors above, or five calls in a row that failed. The tests run on, unreported. |
 | `[M00NReporter] Attachment upload rejected: {}. Remaining uploads for this run may be skipped.` | HTTP 413, or the run hit its attachment quota. Attachments already uploaded are kept. |
 | `[M00NReporter] Attachment skipped: "..." (N MB) exceeds 200 MB limit` | Over the per-attachment ceiling. The factory returned `null` and nothing was uploaded. |
-| `[M00NReporter] No active test found for: {}` | A result arrived with no matching start. Two tests sharing one `@DisplayName` in a class collide this way on 1.5.1, see Known Limitations. |
 | `[M00NReporter] No active test found for attachment: {}` | `attach` was called outside a running test. Use `attachToTest(testId, ...)`. |
 | Nothing at all in the console | No SLF4J binding on the test classpath. |
 | A launch appears with no tests in it | `junit-platform.properties` is missing, or does not enable extension auto-detection. The run-level listener opened the launch; the per-test extension never registered. |
 | A launch is failed and every test in it passed | JUnit failed a test this reporter does not list: one in a class without the extension (see Quick Start), or one that runs on another engine, such as JUnit 4 tests on Vintage. The output of the build names it. |
 | `@Step` methods produce no steps | The AspectJ agent is not attached. Check that `-javaagent` reached the test JVM. |
 
-## Known Limitations
-
-Tests are keyed by suite plus display name on 1.5.1, not by JUnit's unique id. Two tests in one class
-with the same `@DisplayName` overwrite each other, and one test's result is reported against the
-other's id. Both look real in the dashboard.
-
-The published jar carries a `logback.xml` at its root. If your project has no logging configuration
-of its own, logback uses that one, which sets its own console pattern and writes
-`test-results/m00n-reporter.log` under the working directory. A `src/test/resources/logback-test.xml`
-takes precedence over it:
+Logback without a configuration of its own prints every DEBUG line of the reporter. A
+`src/test/resources/logback-test.xml` sets the level:
 
 ```xml
 <configuration>
@@ -473,13 +471,12 @@ takes precedence over it:
 </configuration>
 ```
 
+## Known Limitations
+
 A dynamic test gets no automatic screenshot or trace. `M00NReporter.getInstance().attach(...)` works
 inside one.
 
 A JVM that is killed leaves its launch running, because nothing is left to close it.
-
-Attributes cannot be driven from CI without writing the value into `m00n.properties`, as described
-under Configuration.
 
 ## Building from Source
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-27
+
+A launch now looks the way the build does, neither better nor worse. No title of an ordinary test has changed, so its history continues.
+
 ### Fixed
 - A failure that belongs to no test is now a failed result with JUnit's own exception, instead of nothing at all under a launch that said "passed" or "finished". A class whose `@BeforeAll` or `@AfterAll` throws gets `Class setup failed` or `Class teardown failed` beside its tests. A method whose `@MethodSource` throws is reported under its own name, and a global resource that fails to close under the name of the engine.
 - `@TestFactory`: every dynamic test is a result of its own, below the name of the factory, with dynamic containers as levels in between. Steps and attachments made in a dynamic test belong to it. The factory used to be opened as a test that nothing completed, which made every launch with one red and left its dynamic tests out.
@@ -18,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - A failed test is reported once JUnit has decided, after its `@AfterEach`, the way a passed test always was. Its duration and its steps now include the teardown.
 
-No title of an ordinary test has changed, so its history continues.
+## [1.6.0] - 2026-08-22
 
 ### Security
 - The client no longer follows HTTP redirects. The project API key travels in `X-API-Key`, a custom header, and a client drops only the standard `Authorization` header when a redirect crosses to another host, so a redirect from the configured server could have delivered the key to any host it named. The ingest API does not redirect, so one is now reported as an error instead.
