@@ -47,10 +47,12 @@ public class M00NReporter {
     private volatile String runId;
     private volatile boolean runStarted = false;
     private volatile boolean runEnded = false;
-    private final AtomicReference<Object> runOwner = new AtomicReference<>();
+    private final AtomicReference<Set<String>> runningTests = new AtomicReference<>();
     
     // Test tracking (thread-safe)
     private final ConcurrentMap<String, TestResult> activeTests = new ConcurrentHashMap<>();
+    // The keys that got a result, until JUnit has finished the test
+    private final Set<String> startedKeys = ConcurrentHashMap.newKeySet();
     private final AtomicInteger totalTests = new AtomicInteger(0);
     private final AtomicInteger completedTests = new AtomicInteger(0);
     
@@ -136,15 +138,22 @@ public class M00NReporter {
     }
     
     /**
-     * Gives the run to one listener. A launcher used inside a test brings a listener of its own,
-     * and what fails in there is the business of that test.
+     * Gives the run to one listener, known by the set in which it keeps the ids that are running. A
+     * launcher used inside a test brings a listener of its own, and what fails in there is the
+     * business of that test.
      */
-    boolean claimRun(Object listener) {
-        return runOwner.compareAndSet(null, listener) || runOwner.get() == listener;
+    boolean claimRun(Set<String> running) {
+        return runningTests.compareAndSet(null, running) || runningTests.get() == running;
     }
 
-    void releaseRun(Object listener) {
-        runOwner.compareAndSet(listener, null);
+    void releaseRun(Set<String> running) {
+        runningTests.compareAndSet(running, null);
+    }
+
+    /** True while the listener that owns the run has this test or container running. */
+    boolean isExecuting(String uniqueId) {
+        Set<String> running = runningTests.get();
+        return running != null && running.contains(uniqueId);
     }
 
     /**
@@ -210,6 +219,19 @@ public class M00NReporter {
         if (!enabled || !runStarted || runEnded) return;
         
         runEnded = true;
+        
+        // The last test may have left its thread interrupted, and nothing can be waited for then.
+        boolean interrupted = Thread.interrupted();
+        try {
+            finishRun(status);
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+    
+    private void finishRun(String status) {
 
         // Drain any buffered step events before signalling run end
         if (stepBatcher != null) {
@@ -251,6 +273,7 @@ public class M00NReporter {
         runEnded = false;
         runId = null;
         activeTests.clear();
+        startedKeys.clear();
         pendingUploads.clear();
         
         // Reset all counters
@@ -321,6 +344,7 @@ public class M00NReporter {
         result.setRetry(retry); // Set retry BEFORE sending to API
         
         activeTests.put(key, result);
+        startedKeys.add(key);
         
         // Fire-and-forget test start
         Map<String, Object> payload = new HashMap<>();
@@ -429,6 +453,11 @@ public class M00NReporter {
      */
     public TestResult getActiveTest(String key) {
         return activeTests.get(key);
+    }
+    
+    /** True when a result was started under this key. Asked once, when JUnit finishes the test. */
+    boolean wasStarted(String key) {
+        return startedKeys.remove(key);
     }
     
     /**

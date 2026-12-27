@@ -23,8 +23,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>Responsibilities:</p>
  * <ul>
  *   <li>testPlanExecutionStarted: Start the M00N run with total test count</li>
- *   <li>executionFinished: Report a failure that belongs to no test, such as @BeforeAll, and
- *       complete the dynamic tests</li>
+ *   <li>executionFinished: Complete the dynamic tests, and report every failure that nobody else
+ *       reports, such as @BeforeAll</li>
  *   <li>testPlanExecutionFinished: End the M00N run with final status</li>
  * </ul>
  * 
@@ -42,6 +42,9 @@ public class M00NTestExecutionListener implements TestExecutionListener {
     /** True once JUnit finished a test or a container as FAILED. */
     private volatile boolean anythingFailed;
     
+    /** The ids of the tests and containers that JUnit has started and not finished. */
+    private final Set<String> running = ConcurrentHashMap.newKeySet();
+    
     /** Containers whose children were reached: what fails in them after that is teardown. */
     private final Set<String> reachedChildren = ConcurrentHashMap.newKeySet();
     
@@ -50,10 +53,11 @@ public class M00NTestExecutionListener implements TestExecutionListener {
         try {
             plan = null;
             anythingFailed = false;
+            running.clear();
             reachedChildren.clear();
             
             M00NReporter reporter = M00NReporter.getInstance();
-            if (!reporter.isEnabled() || !reporter.claimRun(this)) return;
+            if (!reporter.isEnabled() || !reporter.claimRun(running)) return;
             plan = testPlan;
             
             // Count test identifiers - includes both regular tests and test templates
@@ -80,6 +84,9 @@ public class M00NTestExecutionListener implements TestExecutionListener {
     
     @Override
     public void executionStarted(TestIdentifier identifier) {
+        if (plan != null) {
+            running.add(identifier.getUniqueId());
+        }
         markParentReached(identifier);
     }
     
@@ -96,42 +103,61 @@ public class M00NTestExecutionListener implements TestExecutionListener {
     
     @Override
     public void executionFinished(TestIdentifier identifier, TestExecutionResult result) {
-        if (identifier.isTest() && isDynamic(identifier)) {
-            completeDynamicTest(identifier, result);
-        }
-        
         TestPlan current = plan;
-        if (current == null || result.getStatus() != TestExecutionResult.Status.FAILED) return;
+        if (current == null) return;
         
-        anythingFailed = true;
-        // A failed test is reported by M00NExtension. A failed container has nobody else.
-        if (identifier.isTest()) return;
+        boolean failed = result.getStatus() == TestExecutionResult.Status.FAILED;
+        if (failed) {
+            anythingFailed = true;
+        }
         try {
-            reportContainer(current, identifier, result.getThrowable().orElse(null));
+            Throwable error = result.getThrowable().orElse(null);
+            if (identifier.isTest()) {
+                finishTest(current, identifier, result.getStatus(), error);
+            } else if (failed) {
+                reportContainer(current, identifier, error);
+            }
         } catch (Exception e) {
             log.warn("[M00NReporter] Failed to report '{}': {}", identifier.getDisplayName(), e.getMessage());
+        } finally {
+            running.remove(identifier.getUniqueId());
         }
     }
     
     /**
-     * Completes the result that M00NExtension opened for a dynamic test. Whoever owns the run: a
-     * result that was opened has to be closed.
+     * M00NExtension has reported an ordinary test by now. It only opens a dynamic one, because JUnit
+     * tells no extension how that ended. And it never hears of a test that failed while JUnit
+     * prepared it, or in a class or an engine without the extension: a failure is reported from
+     * here, so that a red launch has a reason in it.
      */
-    private static void completeDynamicTest(TestIdentifier identifier, TestExecutionResult result) {
-        try {
-            M00NReporter reporter = M00NReporter.getInstance();
-            String key = identifier.getUniqueId();
-            if (reporter.getActiveTest(key) == null) return; // A class the extension does not watch
-            
-            String status = switch (result.getStatus()) {
+    private static void finishTest(TestPlan current, TestIdentifier test, TestExecutionResult.Status status,
+                                   Throwable error) {
+        M00NReporter reporter = M00NReporter.getInstance();
+        String key = test.getUniqueId();
+        if (!reporter.wasStarted(key) && status == TestExecutionResult.Status.FAILED) {
+            startMissedTest(current, test);
+        }
+        if (reporter.getActiveTest(key) != null) {
+            reporter.completeTest(switch (status) {
                 case SUCCESSFUL -> "passed";
                 case ABORTED -> "skipped";
                 case FAILED -> "failed";
-            };
-            reporter.completeTest(status, result.getThrowable().orElse(null), key);
-        } catch (Exception e) {
-            log.warn("[M00NReporter] Failed to complete '{}': {}", identifier.getDisplayName(), e.getMessage());
+            }, error, key);
         }
+    }
+    
+    /** Opens a result for a test that the extension never saw, with the title it would have had. */
+    private static void startMissedTest(TestPlan current, TestIdentifier test) {
+        if (test.getSource().orElse(null) instanceof MethodSource method && !isDynamic(test)) {
+            try {
+                M00NExtension.startTest(new M00NExtension.TestNode(
+                    method.getJavaClass(), method.getJavaMethod(), test.getUniqueId(), test.getDisplayName()));
+                return;
+            } catch (Exception e) {
+                // The method cannot be loaded from here; the names in the plan are still known
+            }
+        }
+        startWhereItStands(current, test, test.getDisplayName(), null);
     }
     
     /**
@@ -140,39 +166,51 @@ public class M00NTestExecutionListener implements TestExecutionListener {
      * because history is grouped by title.
      */
     private void reportContainer(TestPlan current, TestIdentifier container, Throwable error) {
+        boolean teardown = reachedChildren.contains(container.getUniqueId());
+        if (startWhereItStands(current, container,
+                teardown ? "Class teardown failed" : "Class setup failed",
+                teardown ? "Teardown failed" : "Setup failed")) {
+            M00NReporter.getInstance().completeTest("failed", error, container.getUniqueId());
+        }
+    }
+    
+    /**
+     * Opens a result below the class that an identifier belongs to.
+     *
+     * @param ofClass the title when it is the class itself
+     * @param ofEngine the title of a container that has no class: the engine, or one of its files
+     */
+    private static boolean startWhereItStands(TestPlan current, TestIdentifier identifier,
+                                              String ofClass, String ofEngine) {
         LinkedList<String> titles = new LinkedList<>();
-        TestIdentifier owner = container;
+        TestIdentifier owner = identifier;
         while (owner != null && !isClass(owner)) {
             titles.addFirst(titleOf(owner));
             owner = current.getParent(owner).orElse(null);
         }
         
-        String phase = reachedChildren.contains(container.getUniqueId()) ? "teardown" : "setup";
         String suite;
         String className = null;
-        List<String> path = titles;
-        if (owner == null) {
-            // The engine itself, or a container of an engine that knows no classes
-            suite = container.getDisplayName();
-            path = List.of(phase.equals("setup") ? "Setup failed" : "Teardown failed");
-        } else {
+        if (owner != null) {
             suite = suiteOf(owner);
             className = ((ClassSource) owner.getSource().orElseThrow()).getClassName();
             if (titles.isEmpty()) {
-                path = List.of("Class " + phase + " failed");
+                titles.add(ofClass);
             }
+        } else if (identifier.isTest()) {
+            suite = titles.removeFirst(); // The engine
+        } else {
+            suite = identifier.getDisplayName();
+            titles = new LinkedList<>(List.of(ofEngine));
         }
-        
-        M00NReporter reporter = M00NReporter.getInstance();
-        String key = container.getUniqueId();
-        if (reporter.startTest(suite, path, className, 0, key) != null) {
-            reporter.completeTest("failed", error, key);
-        }
+        return M00NReporter.getInstance()
+            .startTest(suite, titles, className, 0, identifier.getUniqueId()) != null;
     }
     
     /** A dynamic container can name a class as its source and is still no class. */
     private static boolean isClass(TestIdentifier identifier) {
-        return identifier.getSource().orElse(null) instanceof ClassSource && !isDynamic(identifier);
+        return identifier.isContainer() && !isDynamic(identifier)
+            && identifier.getSource().orElse(null) instanceof ClassSource;
     }
     
     private static boolean isDynamic(TestIdentifier identifier) {
@@ -207,7 +245,7 @@ public class M00NTestExecutionListener implements TestExecutionListener {
             plan = null;
             
             M00NReporter reporter = M00NReporter.getInstance();
-            reporter.releaseRun(this);
+            reporter.releaseRun(running);
             
             String status;
             if (anythingFailed) {

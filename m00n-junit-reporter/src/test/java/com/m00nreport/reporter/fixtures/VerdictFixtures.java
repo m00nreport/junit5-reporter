@@ -22,9 +22,6 @@ import org.junit.jupiter.api.extension.InvocationInterceptor;
 import org.junit.jupiter.api.extension.TestExecutionExceptionHandler;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.junit.platform.engine.discovery.DiscoverySelectors;
-import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
-import org.junit.platform.launcher.core.LauncherFactory;
 import org.junitpioneer.jupiter.ExpectedToFail;
 import org.junitpioneer.jupiter.RetryingTest;
 import org.opentest4j.TestAbortedException;
@@ -269,18 +266,23 @@ public final class VerdictFixtures {
         }
     }
 
-    /** The way extensions are tested: a launcher inside a test, over a class that has to fail. */
+    /** Code that restores the interrupt flag, as it should, leaves it on the thread of the test. */
     @TestMethodOrder(MethodOrderer.MethodName.class)
-    public static class UsesALauncher {
+    public static class LeavesTheFlag {
         @Test
-        void a_startsIt() {
-            LauncherFactory.create().execute(LauncherDiscoveryRequestBuilder.request()
-                    .selectors(DiscoverySelectors.selectClass(ContainerFixtures.BeforeAllThrows.class))
-                    .build());
+        void a_interrupted() {
+            Thread.currentThread().interrupt();
+        }
+
+        @TestFactory
+        Stream<DynamicTest> b_dynamic() {
+            return Stream.of("one", "two").map(name ->
+                    dynamicTest(name, () -> Thread.currentThread().interrupt()));
         }
 
         @Test
-        void b_comesAfter() {
+        void c_interruptedAsWell() {
+            Thread.currentThread().interrupt();
         }
     }
 

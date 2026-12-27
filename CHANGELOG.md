@@ -16,8 +16,9 @@ A launch now looks the way the build does, neither better nor worse. No title of
 - `@TestFactory`: every dynamic test is a result of its own, below the name of the factory, with dynamic containers as levels in between. Steps and attachments made in a dynamic test belong to it. The factory used to be opened as a test that nothing completed, which made every launch with one red and left its dynamic tests out.
 - The status of a launch is JUnit's own verdict. A test that passed on its retry no longer fails the launch, and a failure is never missed: neither one that has no test, nor one in a class the extension does not watch, nor one of two invocations that share a display name.
 - The status of a test is JUnit's own as well. `Assumptions.abort("...")` and JUnit Pioneer's `@ExpectedToFail` are skipped with their reason, and a test whose exception an extension handled is passed. All three used to be failed, in a build that was green. An attempt that `@RetryingTest` repeats stays failed with its error, because that is what makes a test flaky.
-- A test that fails before `@BeforeEach`, for example in the constructor of its class, is reported as failed. It was left out.
-- A JUnit `Launcher` started inside a test no longer closes the run around it.
+- Every failed test is reported. One that failed before `@BeforeEach`, in the constructor of its class or while JUnit prepared its extensions, was left out, and so was one in a class or an engine that the extension does not watch.
+- Tests that a test runs inside itself, with a `Launcher` or `EngineTestKit` of its own, are no longer reported into the launch, and no longer close it. Fixtures that fail on purpose used to turn it red.
+- A test that leaves its thread interrupted is reported. Its result was never sent, and the launch showed it as failed.
 
 ### Changed
 - A failed test is reported once JUnit has decided, after its `@AfterEach`, the way a passed test always was. Its duration and its steps now include the teardown.

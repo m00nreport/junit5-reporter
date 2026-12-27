@@ -2,6 +2,8 @@ package com.m00nreport.reporter;
 
 import com.google.gson.JsonObject;
 import com.m00nreport.reporter.fixtures.ContainerFixtures;
+import com.m00nreport.reporter.fixtures.DynamicFixtures;
+import com.m00nreport.reporter.fixtures.ForeignFixtures;
 import com.m00nreport.reporter.fixtures.VerdictFixtures;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -218,15 +220,89 @@ class RunVerdictTest {
     @Test
     @DisplayName("a launcher used inside a test neither fails nor closes the run around it")
     void launcherInsideATest() {
-        RecordedRun run = RecordedRun.of(VerdictFixtures.UsesALauncher.class);
+        for (Map<String, String> parameters : List.of(RecordedRun.AUTODETECT, RecordedRun.PARALLEL)) {
+            testsInsideATest("StartsALauncher",
+                    RecordedRun.with(parameters, ForeignFixtures.StartsALauncher.class));
+        }
+    }
+
+    @Test
+    @DisplayName("neither does EngineTestKit, which has no listener to close what it opened")
+    void testKitInsideATest() {
+        for (Map<String, String> parameters : List.of(RecordedRun.AUTODETECT, RecordedRun.PARALLEL)) {
+            testsInsideATest("StartsATestKit",
+                    RecordedRun.with(parameters, ForeignFixtures.StartsATestKit.class));
+        }
+    }
+
+    private static void testsInsideATest(String suite, RecordedRun run) {
+        assertFalse(run.junitFailed(), "the premise: JUnit calls this build green");
+        assertEquals(List.of("passed: " + suite + " > inner()", "passed: " + suite + " > ok()"),
+                run.results());
+        assertEquals(List.of(), run.unfinished());
+        // The tests inside ran on the thread of this one, and must not end its steps.
+        assertEquals(List.of("before", "after"), RecordedRun.steps(run.result("inner()")));
+        assertEquals("passed", run.verdict());
+        assertTrue(run.paths().lastIndexOf("/api/ingest/v2/test/complete")
+                        < run.paths().indexOf("/api/ingest/v2/run/end"),
+                "the run must stay open for the tests that follow: " + run.paths());
+    }
+
+    @Test
+    @DisplayName("classes run through a suite are reported like any other, in parallel too")
+    void throughASuite() {
+        for (Map<String, String> parameters : List.of(RecordedRun.AUTODETECT, RecordedRun.PARALLEL)) {
+            RecordedRun run = RecordedRun.with(parameters, ForeignFixtures.InASuite.class);
+
+            assertEquals(List.of(
+                    "failed: FailsThenPasses > adds",
+                    "failed: Inner > Class setup failed",
+                    "failed: NeverRecovers > Broken",
+                    "failed: NeverRecovers > Broken #1",
+                    "failed: OuterTeardownThrows > Class teardown failed",
+                    "passed: Containers > tree() > alone",
+                    "passed: Containers > tree() > numbers > even > two",
+                    "passed: Containers > tree() > numbers > one",
+                    "passed: FailsThenPasses > adds",
+                    "passed: Inner > innerOk()",
+                    "passed: NestedSetupThrows > outerOk()",
+                    "skipped: OnlyDisabled > off()"), run.results());
+            assertEquals(List.of(), run.unfinished());
+            assertEquals("failed", run.verdict());
+        }
+    }
+
+    @Test
+    @DisplayName("a test that leaves its thread interrupted is reported all the same")
+    void interruptedThread() {
+        RecordedRun run = RecordedRun.of(VerdictFixtures.LeavesTheFlag.class);
 
         assertFalse(run.junitFailed(), "the premise: JUnit calls this build green");
         assertEquals(List.of(
-                "passed: UsesALauncher > a_startsIt()",
-                "passed: UsesALauncher > b_comesAfter()"), run.results());
+                "passed: LeavesTheFlag > a_interrupted()",
+                "passed: LeavesTheFlag > b_dynamic() > one",
+                "passed: LeavesTheFlag > b_dynamic() > two",
+                "passed: LeavesTheFlag > c_interruptedAsWell()"), run.results());
+        assertEquals(List.of(), run.unfinished());
         assertEquals("passed", run.verdict());
-        assertTrue(run.paths().get(run.paths().size() - 1).endsWith("/run/end"),
-                "the run must stay open for the tests that follow: " + run.paths());
+    }
+
+    @Test
+    @DisplayName("a test that JUnit fails while preparing it is a failed result under its own name")
+    void failsInPreparation() {
+        RecordedRun run = RecordedRun.of(ForeignFixtures.FailsInPreparation.class);
+
+        assertEquals(List.of(
+                "failed: FailsInPreparation > bad",
+                "failed: FailsInPreparation > broken()",
+                "passed: FailsInPreparation > good",
+                "passed: FailsInPreparation > ok()"), run.results());
+        assertTrue(run.result("broken()").getAsJsonObject("error").get("stack").getAsString()
+                .contains("the extension broke"));
+        String file = "com/m00nreport/reporter/fixtures/ForeignFixtures$FailsInPreparation.java";
+        assertEquals(List.of("java", "", file, "FailsInPreparation", "broken()"),
+                RecordedRun.strings(run.result("broken()").getAsJsonArray("titlePath")));
+        assertEquals("failed", run.verdict());
     }
 
     @Test
@@ -251,12 +327,18 @@ class RunVerdictTest {
     }
 
     @Test
-    @DisplayName("a failure in a class the extension does not watch still fails the launch")
+    @DisplayName("a failure in a class the extension does not watch is reported, so the red has a reason")
     void withoutTheExtension() {
-        RecordedRun run = RecordedRun.with(Map.of(), VerdictFixtures.Fails.class);
+        RecordedRun run = RecordedRun.with(Map.of(),
+                VerdictFixtures.Fails.class, VerdictFixtures.NeverRecovers.class,
+                VerdictFixtures.FailsThenPasses.class, DynamicFixtures.OneFails.class);
 
-        assertTrue(run.junitFailed());
-        assertEquals(List.of(), run.results());
+        // The titles and the retry are the ones the extension would have sent.
+        assertEquals(List.of(
+                "failed: Fails > broken()",
+                "failed: FailsThenPasses > adds",
+                "failed: NeverRecovers > Broken #1",
+                "failed: OneFails > many() > case 1"), run.results());
         assertEquals("failed", run.verdict());
     }
 }

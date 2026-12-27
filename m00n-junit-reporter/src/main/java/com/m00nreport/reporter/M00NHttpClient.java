@@ -302,6 +302,19 @@ public class M00NHttpClient {
      * Execute request with exponential backoff retry.
      */
     private JsonObject executeWithRetry(Request request, String path) throws IOException {
+        // A test may leave its thread interrupted, and no request gets out of an interrupted thread.
+        // The flag is not ours to keep: whoever runs next may be waiting for it.
+        boolean interrupted = Thread.interrupted();
+        try {
+            return attempt(request, path);
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private JsonObject attempt(Request request, String path) throws IOException {
         if (circuitOpen.get()) {
             throw new IOException("Reporting disabled for this run after repeated failures");
         }

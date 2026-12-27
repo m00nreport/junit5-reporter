@@ -83,6 +83,24 @@ class M00NHttpClientRetryTest {
                 .build());
     }
 
+    @Test
+    @DisplayName("a request leaves on an interrupted thread, and the flag is still up afterwards")
+    void interruptedThread() throws IOException {
+        start(n -> n == 1 ? new Reply(503, "{}") : new Reply(200, "{\"ok\":true}"));
+        M00NHttpClient client = client();
+
+        Thread.currentThread().interrupt();
+        boolean flag;
+        try {
+            // The second attempt has slept before it, which an interrupted thread cannot.
+            assertTrue(client.post("/api/ingest/v2/test/complete", Map.of()).has("ok"));
+        } finally {
+            flag = Thread.interrupted();
+        }
+        assertTrue(flag, "the flag belongs to the test");
+        assertEquals(2, requestCount.get());
+    }
+
     // ---------------------------------------------------------------- permanent
 
     @Test

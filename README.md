@@ -418,6 +418,9 @@ with the exception JUnit reported:
 
 These titles are the same on every run, so a failing hook has a history like any test.
 
+Tests that a test runs inside itself, with a `Launcher` or `EngineTestKit` of its own, are not part of
+the launch. Fixtures that fail on purpose stay the business of the test around them.
+
 A `@TestFactory` method is not a test itself. Its dynamic tests are listed below its name, with every
 `dynamicContainer` as one more level, and a step made in a dynamic test belongs to that test.
 
@@ -455,7 +458,7 @@ without a binding on the test classpath.
 | `[M00NReporter] No active test found for attachment: {}` | `attach` was called outside a running test. Use `attachToTest(testId, ...)`. |
 | Nothing at all in the console | No SLF4J binding on the test classpath. |
 | A launch appears with no tests in it | `junit-platform.properties` is missing, or does not enable extension auto-detection. The run-level listener opened the launch; the per-test extension never registered. |
-| A launch is failed and every test in it passed | JUnit failed a test this reporter does not list: one in a class without the extension (see Quick Start), or one that runs on another engine, such as JUnit 4 tests on Vintage. The output of the build names it. |
+| A class shows only its failed tests | The extension does not watch that class (see Quick Start), or it runs on another engine, such as JUnit 4 tests on Vintage. A failure is reported even then, so that a red launch says why; the tests that passed are not. |
 | `@Step` methods produce no steps | The AspectJ agent is not attached. Check that `-javaagent` reached the test JVM. |
 
 Logback without a configuration of its own prints every DEBUG line of the reporter. A
