@@ -119,6 +119,18 @@ public class TestResult {
         if (error != null) {
             this.error = new ErrorData(error);
         }
+        closeOpenSteps("failed".equals(status) ? "failed" : "passed");
+    }
+
+    /** A step nobody completed ends with its test, or it would show as running for good. */
+    private void closeOpenSteps(String outcome) {
+        for (StepData step : new ArrayList<>(steps)) {
+            if ("running".equals(step.getStatus())) {
+                step.setStatus(outcome);
+                Long since = stepStartMillis.remove(step);
+                step.setDuration(since == null ? 0L : Math.max(0L, System.currentTimeMillis() - since));
+            }
+        }
     }
     
     /** Start times for steps added through addStep, so completeStep can measure them. */
