@@ -10,7 +10,7 @@ plugins {
 }
 
 group = "com.m00nreport"
-version = "1.6.0"
+version = "1.7.0"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
@@ -51,7 +51,10 @@ dependencies {
     // observable by running a real suite through the launcher inside a test.
     testImplementation("org.junit.platform:junit-platform-launcher")
     testImplementation("org.junit.platform:junit-platform-testkit")
+    testImplementation("org.junit.platform:junit-platform-suite")
     testImplementation("ch.qos.logback:logback-classic:1.5.38")
+    // Real retries: how @RetryingTest ends a failed attempt is what the reporter has to read.
+    testImplementation("org.junit-pioneer:junit-pioneer:2.3.0")
 }
 
 tasks.test {

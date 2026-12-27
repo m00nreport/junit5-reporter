@@ -48,7 +48,7 @@ public final class TeardownFixtures {
         }
     }
 
-    /** The failure path, which still reports from inside the interceptor. */
+    /** The plain failure, reported at the same moment as a pass. */
     @ExtendWith(M00NExtension.class)
     public static class FailingBody {
         @Test

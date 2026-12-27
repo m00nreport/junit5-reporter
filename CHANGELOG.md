@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-27
+
+A launch now looks the way the build does, neither better nor worse. No title of an ordinary test has changed, so its history continues.
+
+### Fixed
+- A failure that belongs to no test is now a failed result with JUnit's own exception, instead of nothing at all under a launch that said "passed" or "finished". A class whose `@BeforeAll` or `@AfterAll` throws gets `Class setup failed` or `Class teardown failed` beside its tests. A method whose `@MethodSource` throws is reported under its own name, and a global resource that fails to close under the name of the engine.
+- `@TestFactory`: every dynamic test is a result of its own, below the name of the factory, with dynamic containers as levels in between. Steps and attachments made in a dynamic test belong to it. The factory used to be opened as a test that nothing completed, which made every launch with one red and left its dynamic tests out. Results of dynamic tests are sent in the background, several at a time, and all of them before the launch ends, so a factory of thousands does not wait for the network.
+- The status of a launch is JUnit's own verdict. A test that passed on its retry no longer fails the launch, and a failure is never missed: neither one that has no test, nor one in a class the extension does not watch, nor one of two invocations that share a display name.
+- The status of a test is JUnit's own as well. `Assumptions.abort("...")` and JUnit Pioneer's `@ExpectedToFail` are skipped with their reason, and a test whose exception an extension handled is passed. All three used to be failed, in a build that was green. An attempt that `@RetryingTest` repeats stays failed with its error, because that is what makes a test flaky.
+- Every failed test is reported. One that failed before `@BeforeEach`, in the constructor of its class or while JUnit prepared its extensions, was left out, and so was one in a class or an engine that the extension does not watch.
+- Tests that a test runs inside itself, with a `Launcher` or `EngineTestKit` of its own, are no longer reported into the launch, and no longer close it. Fixtures that fail on purpose used to turn it red.
+- A server that asks for a pause with `Retry-After`, because it accepts only so many requests a minute, gets it: the reporter waits up to a minute and sends the rest. It used to count the refusals as failures and give up on the launch.
+- Once the reporter has given up on a server it sends nothing more. The starts of the remaining tests used to queue up all the same.
+- A test that leaves its thread interrupted is reported. Its result was never sent, and the launch showed it as failed.
+
+### Changed
+- A failed test is reported once JUnit has decided, after its `@AfterEach`, the way a passed test always was. Its duration and its steps now include the teardown.
+
+## [1.6.0] - 2026-08-22
+
 ### Security
 - The client no longer follows HTTP redirects. The project API key travels in `X-API-Key`, a custom header, and a client drops only the standard `Authorization` header when a redirect crosses to another host, so a redirect from the configured server could have delivered the key to any host it named. The ingest API does not redirect, so one is now reported as an error instead.
 - An attachment's content type is sent only when it is a plain `type/subtype`; anything else uploads as `application/octet-stream`, which is what the server records for a part that declares no type. A quoted parameter value may hold a CR or LF, which ends the multipart part header and injects a line into an authenticated upload. Attachment names were already safe: OkHttp percent-encodes CR, LF and `"` in a part filename.

@@ -2,8 +2,7 @@
 # Copy this file to src/test/resources/m00n.properties and fill in your values.
 #
 # Every setting below also resolves from a -D system property or an environment
-# variable, and those win over this file. The exception is m00n.attribute.*, see
-# the bottom of this file.
+# variable, and those win over this file.
 
 # Enable/disable the reporter. Only the exact value "false" disables it.
 m00n.enabled=true
@@ -35,13 +34,14 @@ m00n.maxRetries=3
 # The dashboard renders two keys specially on the launch card, "branch" and
 # "triggered_by". Any other key is stored on the run and readable via the API.
 #
-# Attributes are read from THIS FILE ONLY, and the value is used exactly as
-# written. A -D property does not set one, an environment variable does not set
-# one, and a ${env.VAR} placeholder is NOT substituted - it reaches the server as
-# that literal text and appears on the launch card. To carry CI values into a
-# run, use the two settings that do read the environment:
+# The environment variable for an attribute is M00N_ATTRIBUTE_<NAME>, and the name
+# is sent in lower case. In CI:
 #
-#   M00N_LAUNCH="$GITHUB_REF_NAME #$GITHUB_RUN_NUMBER" \
-#   M00N_TAGS="ci,$GITHUB_REF_NAME" ./gradlew test
+#   M00N_ATTRIBUTE_BRANCH="$GITHUB_REF_NAME" ./gradlew test
+#
+# A value may also name an environment variable of your own. If it is unset or
+# empty, the attribute is left out:
+#
+#   m00n.attribute.branch=${env.GITHUB_REF_NAME}
 m00n.attribute.environment=staging
 m00n.attribute.browser=chromium

@@ -3,12 +3,17 @@ package com.m00nreport.reporter;
 import com.m00nreport.reporter.annotations.TestCaseId;
 import com.m00nreport.reporter.model.TestResult;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.extension.*;
+import org.junit.platform.commons.support.AnnotationSupport;
+import org.opentest4j.MultipleFailuresError;
+import org.opentest4j.TestAbortedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Optional;
 import java.util.regex.Matcher;
@@ -25,7 +30,8 @@ import java.util.regex.Pattern;
  *   <li>Automatic test lifecycle tracking</li>
  *   <li>Retry detection (for @RetryingTest)</li>
  *   <li>Thread-safe parallel execution</li>
- *   <li>Catches intermediate retry failures via InvocationInterceptor</li>
+ *   <li>Every test, and every attempt of a retried one, ends the way JUnit ended it</li>
+ *   <li>Reports every dynamic test of a @TestFactory; the factory itself is no test</li>
  * </ul>
  */
 public class M00NExtension implements 
@@ -40,9 +46,13 @@ public class M00NExtension implements
         ExtensionContext.Namespace.create(M00NExtension.class);
     private static final String TEST_RESULT_KEY = "testResult";
     
-    // Thread-local to track if test was already reported (avoids store access after close)
-    // This is needed because JUnit closes the store between retry attempts in @RetryingTest
-    private static final ThreadLocal<Boolean> reportedInCurrentTest = ThreadLocal.withInitial(() -> false);
+    /** What the title and the retry of a test are made of. The listener has it without a context. */
+    record TestNode(Class<?> testClass, Method method, String uniqueId, String displayName) {
+        static TestNode of(ExtensionContext context) {
+            return new TestNode(context.getRequiredTestClass(), context.getRequiredTestMethod(),
+                context.getUniqueId(), context.getDisplayName());
+        }
+    }
     
     // Pattern to detect retry attempt from display name
     // ONLY matches JUnit Pioneer's @RetryingTest patterns:
@@ -67,43 +77,14 @@ public class M00NExtension implements
     @Override
     public void beforeEach(ExtensionContext context) {
         try {
-            M00NReporter reporter = M00NReporter.getInstance();
-            if (!reporter.isEnabled()) return;
+            // A factory is no test and gets no TestWatcher callback, so a result opened here would
+            // never be completed. Its dynamic tests are reported by interceptDynamicTest.
+            if (!isExecuting(context) || isTestFactory(context)) return;
             
-            // Extract display names for titlePath
-            String suiteName = getSuiteDisplayName(context);
-            
-            // Get test name: prefer @DisplayName on method, fallback to method name.
-            // Appends [TC-N] markers from @TestCaseId so the ingest service auto-links cases.
-            String testName = getTestDisplayNameWithCaseIds(context);
-            
-            // Get retry attempt from context (handles @RetryingTest)
-            // attempt is 1-indexed, retry is 0-indexed
-            int attempt = getRetryAttemptFromContext(context);
-            int retry = attempt > 0 ? attempt - 1 : 0;
-            
-            // Debug: log what we're detecting
-            if (log.isDebugEnabled()) {
-                log.debug("[M00NExtension] beforeEach - displayName: '{}', uniqueId: '{}', attempt: {}, retry: {}", 
-                    context.getDisplayName(), 
-                    context.getUniqueId().substring(Math.max(0, context.getUniqueId().length() - 50)), 
-                    attempt, retry);
-            }
-            
-            // Keep actual class name for filePath
-            String className = context.getRequiredTestClass().getName();
-            
-            // Pass retry count to startTest so it's included in the API request
-            TestResult result = reporter.startTest(suiteName, testName, className, retry, context.getUniqueId());
+            TestResult result = startTest(TestNode.of(context));
             if (result != null) {
-                log.debug("[M00NExtension] Test started: suite='{}', test='{}', retry={}", 
-                    suiteName, testName, retry);
-                
                 // Store in extension context
                 context.getStore(NAMESPACE).put(TEST_RESULT_KEY, result);
-                // Clear the reported flag for this new test/retry attempt
-                // Use thread-local to avoid "store closed" errors with @RetryingTest
-                reportedInCurrentTest.set(false);
                 // Set thread-local for StepProxy
                 M00NStep.setCurrentTest(result);
             }
@@ -112,19 +93,50 @@ public class M00NExtension implements
         }
     }
     
-    @Override
-    public void afterEach(ExtensionContext context) {
-        // Clean up thread-locals EXCEPT reportedInCurrentTest
-        // (TestWatcher callbacks run AFTER afterEach and need this flag)
-        M00NStep.clearCurrentTest();
-        M00NPlaywright.clear();  // Clean up Playwright registrations
-        // NOTE: reportedInCurrentTest is cleared in beforeEach, not here
+    /**
+     * False for a test that one of our tests runs inside itself, with a Launcher or EngineTestKit of
+     * its own. This extension is loaded there too, and those results belong to the test around them.
+     */
+    private static boolean isExecuting(ExtensionContext context) {
+        M00NReporter reporter = M00NReporter.getInstance();
+        return reporter.isEnabled() && reporter.isExecuting(context.getUniqueId());
     }
     
-    /**
-     * Intercept test method execution to catch results BEFORE JUnit Pioneer's retry logic.
-     * This ensures each retry attempt is properly reported, not just the final result.
-     */
+    /** Opens a result for a test, or returns null when there is no run. */
+    static TestResult startTest(TestNode test) {
+        // Extract display names for titlePath
+        String suiteName = suiteTitle(test.testClass());
+        
+        // Get test name: prefer @DisplayName on method, fallback to method name.
+        // Appends [TC-N] markers from @TestCaseId so the ingest service auto-links cases.
+        String testName = getTestDisplayNameWithCaseIds(test);
+        
+        // Get retry attempt (handles @RetryingTest)
+        // attempt is 1-indexed, retry is 0-indexed
+        int attempt = getRetryAttempt(test);
+        int retry = attempt > 0 ? attempt - 1 : 0;
+        
+        // Pass retry count to startTest so it's included in the API request
+        TestResult result = M00NReporter.getInstance()
+            .startTest(suiteName, testName, test.testClass().getName(), retry, test.uniqueId());
+        if (result != null) {
+            log.debug("[M00NExtension] Test started: suite='{}', test='{}', retry={}, uniqueId='{}'", 
+                suiteName, testName, retry, test.uniqueId());
+        }
+        return result;
+    }
+    
+    @Override
+    public void afterEach(ExtensionContext context) {
+        // A test that another one runs inside itself shares its thread, and must not end its steps.
+        if (M00NReporter.getInstance().isEnabled() && !isExecuting(context)) return;
+        
+        // Clean up thread-locals
+        M00NStep.clearCurrentTest();
+        M00NPlaywright.clear();  // Clean up Playwright registrations
+    }
+    
+    /** Watches the body of a test: what it throws, and the page as it was at that moment. */
     @Override
     public void interceptTestMethod(Invocation<Void> invocation,
                                     ReflectiveInvocationContext<Method> invocationContext,
@@ -132,15 +144,63 @@ public class M00NExtension implements
         interceptTest(invocation, extensionContext);
     }
     
-    /**
-     * Intercept test template method execution (for @RetryingTest, @ParameterizedTest, etc.).
-     * This ensures each retry attempt is properly reported.
-     */
+    /** The same for one invocation of a @RetryingTest, @ParameterizedTest and the like. */
     @Override
     public void interceptTestTemplateMethod(Invocation<Void> invocation,
                                             ReflectiveInvocationContext<Method> invocationContext,
                                             ExtensionContext extensionContext) throws Throwable {
         interceptTest(invocation, extensionContext);
+    }
+    
+    /**
+     * Opens a result for one dynamic test of a @TestFactory, so that its steps find it. JUnit has
+     * no TestWatcher for dynamic tests: the listener hears how it ended and completes it.
+     *
+     * <p>JUnit 6 has only this form of the method, and drops the one without the invocation
+     * context without a word: an override of it would simply never be called.</p>
+     */
+    @Override
+    public void interceptDynamicTest(Invocation<Void> invocation,
+                                     DynamicTestInvocationContext invocationContext,
+                                     ExtensionContext extensionContext) throws Throwable {
+        if (!isExecuting(extensionContext)) {
+            invocation.proceed();
+            return;
+        }
+        
+        startDynamicTest(extensionContext);
+        try {
+            invocation.proceed();
+        } finally {
+            M00NStep.clearCurrentTest();
+        }
+    }
+    
+    private void startDynamicTest(ExtensionContext context) {
+        try {
+            // From the test up to its factory: dynamic containers are segments in between.
+            LinkedList<String> titles = new LinkedList<>();
+            ExtensionContext factory = context;
+            while (!isTestFactory(factory)) {
+                titles.addFirst(factory.getDisplayName());
+                factory = factory.getParent().orElseThrow();
+            }
+            Class<?> testClass = factory.getRequiredTestClass();
+            titles.addFirst(containerTitle(testClass, factory.getRequiredTestMethod(), factory.getDisplayName()));
+            
+            TestResult result = M00NReporter.getInstance().startTest(
+                suiteTitle(testClass), titles, testClass.getName(), 0, context.getUniqueId());
+            if (result != null) {
+                M00NStep.setCurrentTest(result);
+            }
+        } catch (Exception e) {
+            log.warn("[M00NExtension] startDynamicTest failed: {}", e.getMessage());
+        }
+    }
+    
+    /** A dynamic test has no element of its own, so this is true for the factory method alone. */
+    private static boolean isTestFactory(ExtensionContext context) {
+        return AnnotationSupport.isAnnotated(context.getElement(), TestFactory.class);
     }
     
     /**
@@ -161,25 +221,18 @@ public class M00NExtension implements
         
         try {
             invocation.proceed();
-            // A returned body is not a passed test yet: @AfterEach has not run, and a failing
-            // teardown fails the test as far as JUnit and the exit code are concerned. The pass
-            // is left to the TestWatcher callbacks below, which fire after every teardown with
-            // the outcome JUnit settled on, and which also see an @Step recorded in @AfterEach.
-            //
-            // The failure path still reports from here: a retry extension catches the throw one
-            // frame up, and past that point there is no attempt left to report.
+            // A returned body is not a passed test yet, and a thrown one not a failed test: @AfterEach
+            // and the other extensions come after this. The TestWatcher callbacks below hear what
+            // JUnit made of it all, for every attempt of a retried test too, and report it.
         } catch (Throwable t) {
-            // Mark test as failed
+            testResult.setThrown(t);
             M00NStep.markFailed();
             
             // CAPTURE PLAYWRIGHT ARTIFACTS IMMEDIATELY - before any @AfterEach runs!
             // This is critical when customers have their own extensions that close the context
             capturePlaywrightArtifacts(testResult, extensionContext);
             
-            // Reported here, before a retry extension catches the throw. Classified rather than
-            // assumed failed: an abandoned assumption is a skip.
-            reportTestResult(extensionContext, classifyThrowable(t), t);
-            throw t; // Re-throw so JUnit Pioneer can handle retry
+            throw t;
         }
     }
     
@@ -357,38 +410,6 @@ public class M00NExtension implements
         return sanitized.substring(0, Math.min(sanitized.length(), 100));
     }
     
-    /**
-     * Report test result immediately. Used by interceptTestMethod to ensure
-     * each retry attempt is reported, not just the final result.
-     */
-    private void reportTestResult(ExtensionContext context, String status, Throwable error) {
-        try {
-            // Use thread-local to check if already reported (avoids store access after close)
-            if (reportedInCurrentTest.get()) {
-                return; // Already reported by interceptor
-            }
-            
-            TestResult testResult = getTestResultSafely(context);
-            if (testResult == null) return;
-            
-            // Mark as reported using thread-local (store may be closed for @RetryingTest)
-            reportedInCurrentTest.set(true);
-            
-            M00NReporter reporter = M00NReporter.getInstance();
-            if (!reporter.isEnabled()) return;
-            
-            String suiteName = getSuiteDisplayName(context);
-            String testName = getTestDisplayNameWithCaseIds(context);
-
-            log.debug("[M00NExtension] Reporting test via interceptor: suite='{}', test='{}', status='{}', retry={}",
-                suiteName, testName, status, testResult.getRetry());
-            
-            reporter.completeTest(status, error, context.getUniqueId());
-        } catch (Exception e) {
-            log.warn("[M00NExtension] reportTestResult failed: {}", e.getMessage());
-        }
-    }
-    
     // =========================================================================
     // TestWatcher - Final test status
     // =========================================================================
@@ -404,49 +425,36 @@ public class M00NExtension implements
     }
     
     /**
-     * Decides whether a throwable that ended a test means "skipped" or "failed".
+     * JUnit's ABORTED is a test that gave up, and is skipped. The one exception is an attempt that a
+     * retry extension will repeat: its body failed, and the extension ends it as aborted to keep the
+     * build green. That failure is what makes the test flaky once a later attempt passes.
      *
-     * <p>An abandoned assumption is a skip: {@code Assumptions.assumeTrue(false)} raises
-     * {@code TestAbortedException} with a message beginning "Assumption failed" and no cause.</p>
+     * <p>Package-private and static so it can be tested without an ExtensionContext.</p>
      *
-     * <p>A retry extension is the complication. JUnit Pioneer's {@code @RetryingTest} reports a
-     * failed ATTEMPT the same way - through {@code TestAbortedException} - but wraps the real
-     * failure, so a cause or an unrelated message means the test failed rather than opted out.</p>
-     *
-     * <p>Package-private and static so it can be tested directly, and so the interceptor and the
-     * TestWatcher callbacks share one copy of the rule rather than each carrying its own.</p>
+     * @param retryAttempt whether this is an attempt of a test that a retry extension runs
+     * @param thrown what the body itself threw, or null when it did not get that far
      */
-    static String classifyThrowable(Throwable cause) {
-        if (cause == null) {
-            return "skipped";
-        }
-        if (!(cause instanceof org.opentest4j.TestAbortedException)) {
-            return "failed";
-        }
-        if (cause.getCause() != null) {
-            return "failed";
-        }
-        String message = cause.getMessage();
-        if (message != null && !message.contains("Assumption")) {
-            return "failed";
-        }
-        return "skipped";
+    static String statusOfAborted(boolean retryAttempt, Throwable thrown) {
+        boolean gaveUp = thrown == null || thrown instanceof TestAbortedException;
+        return retryAttempt && !gaveUp ? "failed" : "skipped";
     }
 
     @Override
     public void testAborted(ExtensionContext context, Throwable cause) {
-        completeTest(context, classifyThrowable(cause), cause);
+        completeTest(context, "skipped", cause);
     }
     
     @Override
     public void testDisabled(ExtensionContext context, Optional<String> reason) {
         try {
+            // JUnit never starts a disabled test, so it is the class around it that has to be running.
+            if (!context.getParent().map(M00NExtension::isExecuting).orElse(false)) return;
             M00NReporter reporter = M00NReporter.getInstance();
-            if (!reporter.isEnabled()) return;
             
-            String suiteName = getSuiteDisplayName(context);
-            String testName = getTestDisplayNameWithCaseIds(context);
-            String className = context.getRequiredTestClass().getName();
+            TestNode test = TestNode.of(context);
+            String suiteName = suiteTitle(test.testClass());
+            String testName = getTestDisplayNameWithCaseIds(test);
+            String className = test.testClass().getName();
 
             // Disabled tests are always first run (retry=0)
             TestResult result = reporter.startTest(suiteName, testName, className, 0, context.getUniqueId());
@@ -460,23 +468,28 @@ public class M00NExtension implements
     
     private void completeTest(ExtensionContext context, String status, Throwable error) {
         try {
-            // Check if already reported by interceptor using thread-local
-            // (avoids store access after close for @RetryingTest scenarios)
-            if (reportedInCurrentTest.get()) {
-                log.debug("[M00NExtension] Test already reported by interceptor, skipping TestWatcher callback");
-                return;
+            if (!isExecuting(context)) return;
+            M00NReporter reporter = M00NReporter.getInstance();
+            
+            TestNode test = TestNode.of(context);
+            String key = test.uniqueId();
+            TestResult result = reporter.getActiveTest(key);
+            if (result == null) {
+                // A constructor or another extension can end a test before our beforeEach is reached.
+                result = startTest(test);
+                if (result == null) return;
             }
             
-            M00NReporter reporter = M00NReporter.getInstance();
-            if (!reporter.isEnabled()) return;
+            Throwable thrown = result.getThrown();
+            boolean retryAttempt = isRetryAttempt(test);
+            if ("skipped".equals(status)) {
+                status = statusOfAborted(retryAttempt, thrown);
+            }
+            if (retryAttempt && thrown != null && error != null && isRetryWrapper(error, thrown)) {
+                error = thrown;
+            }
             
-            String suiteName = getSuiteDisplayName(context);
-            String testName = getTestDisplayNameWithCaseIds(context);
-
-            // Mark as reported before calling completeTest
-            reportedInCurrentTest.set(true);
-            
-            reporter.completeTest(status, error, context.getUniqueId());
+            reporter.completeTest(status, error, key);
         } catch (Exception e) {
             log.warn("[M00NExtension] completeTest failed: {}", e.getMessage());
         }
@@ -501,12 +514,8 @@ public class M00NExtension implements
     // Helpers
     // =========================================================================
     
-    /**
-     * Gets the suite display name from @DisplayName on class or simple class name.
-     */
-    private String getSuiteDisplayName(ExtensionContext context) {
-        Class<?> testClass = context.getRequiredTestClass();
-        
+    /** The name of the suite: @DisplayName on the class, or its simple name. */
+    static String suiteTitle(Class<?> testClass) {
         DisplayName annotation = testClass.getAnnotation(DisplayName.class);
         if (annotation != null && !annotation.value().isEmpty()) {
             return annotation.value();
@@ -520,10 +529,10 @@ public class M00NExtension implements
      * For @RetryingTest, extracts the base name by stripping the attempt suffix.
      * For @ParameterizedTest, uses the full context display name (includes parameters).
      */
-    private String getTestDisplayName(ExtensionContext context) {
+    private static String getTestDisplayName(TestNode test) {
         try {
-            var method = context.getRequiredTestMethod();
-            String uniqueId = context.getUniqueId();
+            var method = test.method();
+            String uniqueId = test.uniqueId();
             boolean isTestTemplate = uniqueId.contains("test-template-invocation");
             
             // Check for @DisplayName on method
@@ -539,7 +548,7 @@ public class M00NExtension implements
             // - @ParameterizedTest: "1: Test name with params [value1] [value2]"
             // - @RepeatedTest: "repetition 1 of 5"
             // - Regular tests: method name or custom display name
-            String contextDisplayName = context.getDisplayName();
+            String contextDisplayName = test.displayName();
             
             if (contextDisplayName != null && !contextDisplayName.isEmpty()) {
                 // For @RetryingTest, strip the attempt suffix
@@ -571,8 +580,8 @@ public class M00NExtension implements
             // Ultimate fallback to method name (humanized)
             return humanizeMethodName(method.getName());
         } catch (Exception e) {
-            // Fallback to context display name
-            return context.getDisplayName();
+            // Fallback to the display name JUnit has for it
+            return test.displayName();
         }
     }
     
@@ -603,7 +612,7 @@ public class M00NExtension implements
      * Converts camelCase method name to readable format.
      * e.g., "testUserLogin" -> "Test user login"
      */
-    private String humanizeMethodName(String methodName) {
+    private static String humanizeMethodName(String methodName) {
         if (methodName == null || methodName.isEmpty()) {
             return methodName;
         }
@@ -623,7 +632,7 @@ public class M00NExtension implements
     }
     
     /**
-     * Same as {@link #getTestDisplayName(ExtensionContext)} but appends
+     * Same as {@link #getTestDisplayName(TestNode)} but appends
      * {@code [TC-N]} markers for every case number resolved from
      * {@link com.m00nreport.reporter.annotations.TestCaseId}. The ingest
      * service's existing extractor picks these up and links the cases.
@@ -631,9 +640,23 @@ public class M00NExtension implements
      * <p>Idempotent: produces the same string within an invocation so the
      * reporter's startTest / completeTest lookup keys match.</p>
      */
-    private String getTestDisplayNameWithCaseIds(ExtensionContext context) {
-        String base = getTestDisplayName(context);
-        List<Integer> caseNumbers = resolveTestCaseNumbers(context);
+    private static String getTestDisplayNameWithCaseIds(TestNode test) {
+        return withCaseIds(getTestDisplayName(test), resolveTestCaseNumbers(test));
+    }
+
+    /**
+     * The title of a method that is no test itself: a factory, or a template that failed before
+     * its invocations. Cases linked one per invocation have nothing to link to here.
+     */
+    static String containerTitle(Class<?> testClass, Method method, String displayName) {
+        TestCaseId annotation = findTestCaseId(testClass, method);
+        if (annotation == null || annotation.parametrized()) {
+            return displayName;
+        }
+        return withCaseIds(displayName, parseCaseNumbers(annotation));
+    }
+
+    private static String withCaseIds(String base, List<Integer> caseNumbers) {
         if (caseNumbers.isEmpty()) {
             return base;
         }
@@ -663,52 +686,33 @@ public class M00NExtension implements
      *       returns the first value only.</li>
      * </ul>
      */
-    private List<Integer> resolveTestCaseNumbers(ExtensionContext context) {
+    private static List<Integer> resolveTestCaseNumbers(TestNode test) {
         try {
-            TestCaseId annotation = null;
-            try {
-                Method method = context.getRequiredTestMethod();
-                annotation = method.getAnnotation(TestCaseId.class);
-            } catch (Exception ignored) {
-                // No method context (e.g. class-disabled) - fall through to class lookup
-            }
+            TestCaseId annotation = findTestCaseId(test.testClass(), test.method());
             if (annotation == null) {
-                Class<?> testClass = context.getRequiredTestClass();
-                annotation = testClass.getAnnotation(TestCaseId.class);
-            }
-            if (annotation == null || annotation.value() == null || annotation.value().isBlank()) {
                 return List.of();
             }
 
-            List<Integer> values = new ArrayList<>();
-            for (String token : annotation.value().split(",")) {
-                String trimmed = token.trim();
-                if (trimmed.isEmpty()) continue;
-                try {
-                    values.add(Integer.parseInt(trimmed));
-                } catch (NumberFormatException nfe) {
-                    log.warn("[M00NExtension] @TestCaseId: skipping non-numeric value '{}'", trimmed);
-                }
-            }
+            List<Integer> values = parseCaseNumbers(annotation);
             if (values.isEmpty()) {
                 return List.of();
             }
 
-            boolean isTemplate = context.getUniqueId().contains("test-template-invocation");
+            boolean isTemplate = test.uniqueId().contains("test-template-invocation");
 
             if (annotation.parametrized()) {
                 if (!isTemplate) {
                     log.warn("[M00NExtension] @TestCaseId(parametrized=true) on non-template test '{}'; using first value only",
-                        context.getDisplayName());
+                        test.displayName());
                     return List.of(values.get(0));
                 }
-                int invocation = extractInvocationIndex(context.getUniqueId());
+                int invocation = extractInvocationIndex(test.uniqueId());
                 if (invocation < 1) {
                     return List.of();
                 }
                 if (invocation > values.size()) {
                     log.warn("[M00NExtension] @TestCaseId(parametrized=true): invocation #{} exceeds value count {} for '{}'",
-                        invocation, values.size(), context.getDisplayName());
+                        invocation, values.size(), test.displayName());
                     return List.of();
                 }
                 return List.of(values.get(invocation - 1));
@@ -722,11 +726,30 @@ public class M00NExtension implements
         }
     }
 
+    private static TestCaseId findTestCaseId(Class<?> testClass, Method method) {
+        TestCaseId annotation = method.getAnnotation(TestCaseId.class);
+        return annotation != null ? annotation : testClass.getAnnotation(TestCaseId.class);
+    }
+
+    private static List<Integer> parseCaseNumbers(TestCaseId annotation) {
+        List<Integer> values = new ArrayList<>();
+        for (String token : annotation.value().split(",")) {
+            String trimmed = token.trim();
+            if (trimmed.isEmpty()) continue;
+            try {
+                values.add(Integer.parseInt(trimmed));
+            } catch (NumberFormatException nfe) {
+                log.warn("[M00NExtension] @TestCaseId: skipping non-numeric value '{}'", trimmed);
+            }
+        }
+        return values;
+    }
+
     /**
      * Extracts the 1-based invocation index from a test template unique ID.
      * Returns -1 if no invocation segment is present.
      */
-    private int extractInvocationIndex(String uniqueId) {
+    private static int extractInvocationIndex(String uniqueId) {
         if (uniqueId == null) return -1;
         Matcher matcher = INVOCATION_INDEX_PATTERN.matcher(uniqueId);
         if (matcher.find()) {
@@ -744,7 +767,7 @@ public class M00NExtension implements
      * Only matches JUnit Pioneer's @RetryingTest "Attempt N" pattern.
      * Does NOT match parameterized test patterns like "[1]" or "#1".
      */
-    private RetryInfo parseRetryInfo(String displayName) {
+    private static RetryInfo parseRetryInfo(String displayName) {
         if (displayName == null || displayName.isEmpty()) {
             return new RetryInfo("", 0);  // Empty string instead of null to avoid NPE
         }
@@ -769,7 +792,7 @@ public class M00NExtension implements
     }
     
     /**
-     * Gets retry attempt from extension context.
+     * Gets the retry attempt of a test, counted from 1, or 0 when it is no retry.
      * 
      * IMPORTANT: Only JUnit Pioneer's @RetryingTest creates actual retries.
      * Other test templates (@ParameterizedTest, @RepeatedTest) use invocation numbers
@@ -781,10 +804,10 @@ public class M00NExtension implements
      * 
      * We ONLY detect retries from the explicit "Attempt N" pattern in display names.
      */
-    private int getRetryAttemptFromContext(ExtensionContext context) {
-        String displayName = context.getDisplayName();
+    private static int getRetryAttempt(TestNode test) {
+        String displayName = test.displayName();
         
-        log.debug("[M00NExtension] getRetryAttemptFromContext - displayName='{}'", displayName);
+        log.debug("[M00NExtension] getRetryAttempt - displayName='{}'", displayName);
         
         // Only parse "Attempt N" from display name - this is JUnit Pioneer's @RetryingTest pattern
         // Do NOT use unique ID patterns like [test-template-invocation:#N] - those are 
@@ -798,8 +821,8 @@ public class M00NExtension implements
         // JUnit Pioneer 2.x names its invocations "[1]" and "[2]", not "Attempt N". A bracketed
         // index is not a retry in general - @ParameterizedTest names invocations the same way - so
         // it counts as an attempt only on a method that declares a retrying test.
-        if (isRetryingTest(context)) {
-            Matcher indexMatcher = INVOCATION_INDEX_PATTERN.matcher(context.getUniqueId());
+        if (isRetryingTest(test.method())) {
+            Matcher indexMatcher = INVOCATION_INDEX_PATTERN.matcher(test.uniqueId());
             if (indexMatcher.find()) {
                 int attempt = Integer.parseInt(indexMatcher.group(1));
                 log.debug("[M00NExtension] Retrying test, attempt {} from invocation index", attempt);
@@ -812,22 +835,34 @@ public class M00NExtension implements
     }
 
     /**
+     * True when a retry extension put what the body threw inside a sentence about the attempt. A
+     * teardown that failed after the body only carries it along as suppressed, and stays the error.
+     */
+    private static boolean isRetryWrapper(Throwable error, Throwable thrown) {
+        if (error instanceof MultipleFailuresError attempts) {
+            // The last attempt of JUnit Pioneer lists the failures of all of them.
+            return attempts.getFailures().stream().anyMatch(failure -> failure.getCause() == thrown);
+        }
+        return error instanceof TestAbortedException || error.getCause() == thrown;
+    }
+
+    /** An invocation that a retry extension may repeat. Nothing repeats a plain test, whatever its name. */
+    private static boolean isRetryAttempt(TestNode test) {
+        return extractInvocationIndex(test.uniqueId()) > 0 && getRetryAttempt(test) > 0;
+    }
+
+    /**
      * True when the test method declares a retrying test.
      *
      * <p>Matched by annotation SIMPLE NAME so this library does not take a compile dependency on
      * JUnit Pioneer, which is optional for consumers - the reporter must work in a project that
      * has never heard of it.</p>
      */
-    private boolean isRetryingTest(ExtensionContext context) {
-        try {
-            for (java.lang.annotation.Annotation annotation :
-                    context.getRequiredTestMethod().getAnnotations()) {
-                if (isRetryingAnnotationName(annotation.annotationType().getSimpleName())) {
-                    return true;
-                }
+    private static boolean isRetryingTest(Method method) {
+        for (java.lang.annotation.Annotation annotation : method.getAnnotations()) {
+            if (isRetryingAnnotationName(annotation.annotationType().getSimpleName())) {
+                return true;
             }
-        } catch (Exception e) {
-            // no test method in this context; not a retry
         }
         return false;
     }

@@ -13,6 +13,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
@@ -49,6 +50,9 @@ class M00NHttpClientRetryTest {
             Reply reply = handler.apply(n);
             byte[] body = reply.body.getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
+            if (reply.retryAfter != null) {
+                exchange.getResponseHeaders().add("Retry-After", reply.retryAfter);
+            }
             exchange.sendResponseHeaders(reply.status, body.length);
             try (OutputStream os = exchange.getResponseBody()) {
                 os.write(body);
@@ -65,8 +69,9 @@ class M00NHttpClientRetryTest {
         }
     }
 
-    private record Reply(int status, String body) {
-        Reply {
+    private record Reply(int status, String body, String retryAfter) {
+        Reply(int status, String body) {
+            this(status, body, null);
         }
     }
 
@@ -81,6 +86,73 @@ class M00NHttpClientRetryTest {
                 .maxRetries(3)
                 .timeout(2000)
                 .build());
+    }
+
+    @Test
+    @DisplayName("a pause the server asks for is waited out and is no failed attempt")
+    void retryAfterIsHonoured() throws IOException {
+        // The first answer proves that the server is up; then two refusals that name one second.
+        start(n -> n == 2 || n == 3 ? new Reply(500, "{}", "1") : new Reply(200, "{\"ok\":true}"));
+        M00NHttpClient client = new M00NHttpClient(M00NConfig.builder()
+                .serverUrl(baseUrl).apiKey("m00n_test_key").maxRetries(1).timeout(2000).build());
+        client.post("/api/ingest/v2/run/start", Map.of());
+
+        long startedAt = System.nanoTime();
+        assertThrows(IOException.class, () -> client.post("/api/ingest/v2/test/complete", Map.of()),
+                "one pause per answer: a server that only ever asks to wait is not waited for");
+        long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000;
+
+        assertTrue(elapsedMs >= 900, "the pause was not waited out: " + elapsedMs + "ms");
+        assertEquals(3, requestCount.get());
+        assertTrue(client.post("/api/ingest/v2/test/complete", Map.of()).has("ok"));
+    }
+
+    @Test
+    @DisplayName("a pause is bounded, whatever the server asks for")
+    void retryAfterThatIsNoNumber() throws IOException {
+        start(n -> new Reply(503, "{}", n == 1 ? "Wed, 21 Oct 2026 07:28:00 GMT" : "-5"));
+        M00NHttpClient client = client();
+
+        long startedAt = System.nanoTime();
+        assertThrows(IOException.class, () -> client.post("/api/ingest/v2/run/end", Map.of()));
+        assertTrue((System.nanoTime() - startedAt) / 1_000_000 < 10_000);
+        assertEquals(3, requestCount.get(), "the usual three attempts");
+        assertEquals(60, M00NHttpClient.pauseSeconds("86400"));
+        assertEquals(0, M00NHttpClient.pauseSeconds(null));
+        assertEquals(0, M00NHttpClient.pauseSeconds(""));
+    }
+
+    @Test
+    @DisplayName("once reporting was given up nothing is sent in the background either")
+    void givenUpMeansSilent() throws Exception {
+        start(n -> json(401, "INVALID_API_KEY"));
+        M00NHttpClient client = client();
+        assertThrows(IOException.class, () -> client.post("/api/ingest/v2/run/start", Map.of()));
+
+        for (int i = 0; i < 50; i++) {
+            client.postAsync("/api/ingest/v2/test/start", Map.of()).get(5, TimeUnit.SECONDS);
+        }
+        Thread.sleep(100);
+
+        assertEquals(1, requestCount.get());
+    }
+
+    @Test
+    @DisplayName("a request leaves on an interrupted thread, and the flag is still up afterwards")
+    void interruptedThread() throws IOException {
+        start(n -> n == 1 ? new Reply(503, "{}") : new Reply(200, "{\"ok\":true}"));
+        M00NHttpClient client = client();
+
+        Thread.currentThread().interrupt();
+        boolean flag;
+        try {
+            // The second attempt has slept before it, which an interrupted thread cannot.
+            assertTrue(client.post("/api/ingest/v2/test/complete", Map.of()).has("ok"));
+        } finally {
+            flag = Thread.interrupted();
+        }
+        assertTrue(flag, "the flag belongs to the test");
+        assertEquals(2, requestCount.get());
     }
 
     // ---------------------------------------------------------------- permanent

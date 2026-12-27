@@ -14,8 +14,10 @@ place, so there is no second copy to fall out of date.
 
 ```
 src/main/java/com/m00nreport/reporter/
-  M00NTestExecutionListener   Run-level lifecycle. Registered via ServiceLoader, always loads.
-  M00NExtension               Per-test lifecycle, retry detection, Playwright capture on failure.
+  M00NTestExecutionListener   Run-level lifecycle, the status of the run, and failures that belong
+                              to no test. Registered via ServiceLoader, always loads.
+  M00NExtension               Per-test lifecycle, dynamic tests, retry detection, Playwright capture
+                              on failure.
                               Registered as a JUnit Extension service, so it needs
                               junit.jupiter.extensions.autodetection.enabled=true.
   M00NStepAspect              The @Step aspect. Applied by the AspectJ agent at class load.

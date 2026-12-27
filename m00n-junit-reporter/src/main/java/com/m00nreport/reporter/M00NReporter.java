@@ -13,6 +13,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * M00N Reporter - Sends test results to M00N Report dashboard.
@@ -46,15 +47,25 @@ public class M00NReporter {
     private volatile String runId;
     private volatile boolean runStarted = false;
     private volatile boolean runEnded = false;
+    private final AtomicReference<Set<String>> runningTests = new AtomicReference<>();
     
     // Test tracking (thread-safe)
-    private final ConcurrentMap<String, TestResult> activeTests = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, OpenTest> activeTests = new ConcurrentHashMap<>();
+    // The keys that got a result, until JUnit has finished the test
+    private final Set<String> startedKeys = ConcurrentHashMap.newKeySet();
     private final AtomicInteger totalTests = new AtomicInteger(0);
     private final AtomicInteger completedTests = new AtomicInteger(0);
     
     // Async upload executor (recreated on reset)
     private ExecutorService uploadExecutor;
     private final List<Future<?>> pendingUploads = Collections.synchronizedList(new ArrayList<>());
+    
+    // Results of dynamic tests, sent in the background. The permits bound how many can wait, so a
+    // factory of any size runs ahead of a slow server only so far.
+    private static final int MAX_UNDELIVERED = 256;
+    private static final int DELIVERY_TIMEOUT_SECONDS = 120;
+    private final ExecutorService resultSender = createResultSender();
+    private final Semaphore undelivered = new Semaphore(MAX_UNDELIVERED);
     
     // Statistics
     private final AtomicInteger testsStarted = new AtomicInteger(0);  // Actual test executions
@@ -67,6 +78,10 @@ public class M00NReporter {
     private final AtomicLong totalDuration = new AtomicLong(0);
     private final AtomicInteger errors = new AtomicInteger(0);
     private volatile long runStartTime;
+    
+    /** A test that was started: its result, and when its test/start is out of the way. */
+    private record OpenTest(TestResult result, CompletableFuture<Void> startSent) {
+    }
     
     private M00NReporter(M00NConfig config) {
         this.config = config;
@@ -134,6 +149,25 @@ public class M00NReporter {
     }
     
     /**
+     * Gives the run to one listener, known by the set in which it keeps the ids that are running. A
+     * launcher used inside a test brings a listener of its own, and what fails in there is the
+     * business of that test.
+     */
+    boolean claimRun(Set<String> running) {
+        return runningTests.compareAndSet(null, running) || runningTests.get() == running;
+    }
+
+    void releaseRun(Set<String> running) {
+        runningTests.compareAndSet(running, null);
+    }
+
+    /** True while the listener that owns the run has this test or container running. */
+    boolean isExecuting(String uniqueId) {
+        Set<String> running = runningTests.get();
+        return running != null && running.contains(uniqueId);
+    }
+
+    /**
      * Start a new test run.
      */
     public synchronized void startRun(int totalTestCount) {
@@ -196,6 +230,19 @@ public class M00NReporter {
         if (!enabled || !runStarted || runEnded) return;
         
         runEnded = true;
+        
+        // The last test may have left its thread interrupted, and nothing can be waited for then.
+        boolean interrupted = Thread.interrupted();
+        try {
+            finishRun(status);
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+    
+    private void finishRun(String status) {
 
         // Drain any buffered step events before signalling run end
         if (stepBatcher != null) {
@@ -206,7 +253,8 @@ public class M00NReporter {
             stepBatcher.flush();
         }
 
-        // Wait for pending uploads
+        // Results first: one of them can still add an upload
+        waitForResults();
         waitForPendingUploads();
         
         try {
@@ -237,6 +285,7 @@ public class M00NReporter {
         runEnded = false;
         runId = null;
         activeTests.clear();
+        startedKeys.clear();
         pendingUploads.clear();
         
         // Reset all counters
@@ -289,6 +338,12 @@ public class M00NReporter {
      */
     public TestResult startTest(String suiteDisplayName, String testDisplayName, String actualClassName,
                                 int retry, String key) {
+        return startTest(suiteDisplayName, Collections.singletonList(testDisplayName), actualClassName, retry, key);
+    }
+
+    /** The same for a test that stands deeper than its class: every title is a segment. */
+    TestResult startTest(String suiteDisplayName, List<String> titles, String actualClassName,
+                         int retry, String key) {
         if (!enabled || !runStarted) return null;
         
         testsStarted.incrementAndGet(); // Count actual test executions
@@ -297,10 +352,8 @@ public class M00NReporter {
         }
         
         TestResult result = new TestResult();
-        result.start(runId, suiteDisplayName, testDisplayName, actualClassName);
+        result.start(runId, suiteDisplayName, titles, actualClassName);
         result.setRetry(retry); // Set retry BEFORE sending to API
-        
-        activeTests.put(key, result);
         
         // Fire-and-forget test start
         Map<String, Object> payload = new HashMap<>();
@@ -311,7 +364,9 @@ public class M00NReporter {
         payload.put("retry", result.getRetry()); // Now contains correct retry value
         payload.put("startedAt", result.getStartedAt());
         
-        httpClient.postAsync("/api/ingest/v2/test/start", payload);
+        CompletableFuture<Void> startSent = httpClient.postAsync("/api/ingest/v2/test/start", payload);
+        activeTests.put(key, new OpenTest(result, startSent));
+        startedKeys.add(key);
         
         log.debug("[M00NReporter] Test started: {} (retry={})", key, retry);
         
@@ -323,15 +378,39 @@ public class M00NReporter {
      * {@link #startTest(String, String, String, int, String)} for why the key is not the name.
      */
     public void completeTest(String status, Throwable error, String key) {
-        if (!enabled || !runStarted) return;
+        OpenTest test = closeTest(status, error, key);
+        if (test != null) {
+            sendResult(test.result(), completionOf(test.result()), key);
+        }
+    }
+    
+    /**
+     * The same without waiting for the server. A dynamic test can take microseconds, and a request
+     * for each of them, one after another, would decide how long the factory takes.
+     */
+    void completeTestInBackground(String status, Throwable error, String key) {
+        OpenTest test = closeTest(status, error, key);
+        if (test == null) return;
         
-        TestResult result = activeTests.remove(key);
+        Map<String, Object> payload = completionOf(test.result());
+        undelivered.acquireUninterruptibly();
+        test.startSent()
+            .thenRunAsync(() -> sendResult(test.result(), payload, key), resultSender)
+            .whenComplete((sent, failure) -> undelivered.release());
+    }
+    
+    /** Ends the test under this key and counts it. Null when there is none. */
+    private OpenTest closeTest(String status, Throwable error, String key) {
+        if (!enabled || !runStarted) return null;
         
-        if (result == null) {
+        OpenTest test = activeTests.remove(key);
+        
+        if (test == null) {
             log.warn("[M00NReporter] No active test found for: {}", key);
-            return;
+            return null;
         }
         
+        TestResult result = test.result();
         result.end(status, error);
         completedTests.incrementAndGet();
         
@@ -342,49 +421,60 @@ public class M00NReporter {
             case "skipped" -> testsSkipped.incrementAndGet();
         }
         totalDuration.addAndGet(result.getDuration());
+        return test;
+    }
+    
+    private Map<String, Object> completionOf(TestResult result) {
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("testId", result.getTestId());
+        payload.put("runId", runId);
+        payload.put("filePath", result.getFilePath());
+        payload.put("titlePath", result.getTitlePath());
+        payload.put("retry", result.getRetry());
+        payload.put("startedAt", result.getStartedAt());
+        payload.put("endedAt", result.getEndedAt());
+        payload.put("status", result.getStatus());
+        payload.put("duration", result.getDuration());
+        
+        if (result.getError() != null) {
+            Map<String, String> errorMap = new HashMap<>();
+            errorMap.put("message", result.getError().getMessage());
+            errorMap.put("stack", result.getError().getStack());
+            errorMap.put("name", result.getError().getName());
+            payload.put("error", errorMap);
+        }
+        
+        // Convert steps to list of maps
+        List<Map<String, Object>> stepMaps = new ArrayList<>();
+        for (var step : result.getSteps()) {
+            Map<String, Object> stepMap = new HashMap<>();
+            stepMap.put("title", step.getTitle());
+            stepMap.put("category", step.getCategory());
+            stepMap.put("status", step.getStatus());
+            stepMap.put("duration", step.getDuration());
+            stepMap.put("nestingLevel", step.getNestingLevel());
+            stepMap.put("index", step.getIndex());
+            if (step.getError() != null) {
+                Map<String, String> stepErrorMap = new HashMap<>();
+                stepErrorMap.put("message", step.getError().getMessage());
+                stepErrorMap.put("stack", step.getError().getStack());
+                stepMap.put("error", stepErrorMap);
+            }
+            stepMaps.add(stepMap);
+        }
+        payload.put("steps", stepMaps);
+        payload.put("attachments", Collections.emptyList());
+        return payload;
+    }
+    
+    private void sendResult(TestResult result, Map<String, Object> payload, String key) {
+        if (httpClient.isGivenUp()) {
+            // Said once by the client. A line per remaining test would bury the build log.
+            errors.incrementAndGet();
+            return;
+        }
         
         try {
-            // Send test completion
-            Map<String, Object> payload = new HashMap<>();
-            payload.put("testId", result.getTestId());
-            payload.put("runId", runId);
-            payload.put("filePath", result.getFilePath());
-            payload.put("titlePath", result.getTitlePath());
-            payload.put("retry", result.getRetry());
-            payload.put("startedAt", result.getStartedAt());
-            payload.put("endedAt", result.getEndedAt());
-            payload.put("status", result.getStatus());
-            payload.put("duration", result.getDuration());
-            
-            if (result.getError() != null) {
-                Map<String, String> errorMap = new HashMap<>();
-                errorMap.put("message", result.getError().getMessage());
-                errorMap.put("stack", result.getError().getStack());
-                errorMap.put("name", result.getError().getName());
-                payload.put("error", errorMap);
-            }
-            
-            // Convert steps to list of maps
-            List<Map<String, Object>> stepMaps = new ArrayList<>();
-            for (var step : result.getSteps()) {
-                Map<String, Object> stepMap = new HashMap<>();
-                stepMap.put("title", step.getTitle());
-                stepMap.put("category", step.getCategory());
-                stepMap.put("status", step.getStatus());
-                stepMap.put("duration", step.getDuration());
-                stepMap.put("nestingLevel", step.getNestingLevel());
-                stepMap.put("index", step.getIndex());
-                if (step.getError() != null) {
-                    Map<String, String> stepErrorMap = new HashMap<>();
-                    stepErrorMap.put("message", step.getError().getMessage());
-                    stepErrorMap.put("stack", step.getError().getStack());
-                    stepMap.put("error", stepErrorMap);
-                }
-                stepMaps.add(stepMap);
-            }
-            payload.put("steps", stepMaps);
-            payload.put("attachments", Collections.emptyList());
-            
             httpClient.post("/api/ingest/v2/test/complete", payload);
             testsReported.incrementAndGet();
             
@@ -393,7 +483,7 @@ public class M00NReporter {
                 uploadAttachmentsAsync(result);
             }
             
-            log.debug("[M00NReporter] Test completed: {} ({})", key, status);
+            log.debug("[M00NReporter] Test completed: {} ({})", key, result.getStatus());
         } catch (IOException e) {
             log.error("[M00NReporter] Failed to complete test {}: {}", key, e.getMessage());
             errors.incrementAndGet();
@@ -408,7 +498,13 @@ public class M00NReporter {
      * and a step filed under the name reaches whichever of them started last.</p>
      */
     public TestResult getActiveTest(String key) {
-        return activeTests.get(key);
+        OpenTest test = activeTests.get(key);
+        return test != null ? test.result() : null;
+    }
+    
+    /** True when a result was started under this key. Asked once, when JUnit finishes the test. */
+    boolean wasStarted(String key) {
+        return startedKeys.remove(key);
     }
     
     /**
@@ -566,6 +662,32 @@ public class M00NReporter {
         pendingUploads.add(future);
     }
     
+    private static ExecutorService createResultSender() {
+        ThreadPoolExecutor sender = new ThreadPoolExecutor(
+            M00NHttpClient.BACKGROUND_REQUESTS, M00NHttpClient.BACKGROUND_REQUESTS,
+            5, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), task -> {
+                Thread thread = new Thread(task, "m00n-results");
+                thread.setDaemon(true);
+                return thread;
+            });
+        sender.allowCoreThreadTimeOut(true); // No threads are left behind, and no shutdown is needed
+        return sender;
+    }
+    
+    /** Wait for the results that are still on their way: after run/end the server takes none. */
+    private void waitForResults() {
+        try {
+            if (undelivered.tryAcquire(MAX_UNDELIVERED, DELIVERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                undelivered.release(MAX_UNDELIVERED);
+            } else {
+                log.warn("[M00NReporter] {} results could not be delivered before the end of the run",
+                    MAX_UNDELIVERED - undelivered.availablePermits());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+    
     /**
      * Wait for all pending attachment uploads.
      */
@@ -684,7 +806,7 @@ public class M00NReporter {
         return runId;
     }
     
-    // Statistics getters for M00NTestExecutionListener
+    // Counters of attempts, not of tests: a retried failure counts here and fails no launch
     public int getTestsPassed() {
         return testsPassed.get();
     }

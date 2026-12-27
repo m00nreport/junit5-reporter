@@ -47,8 +47,9 @@ class M00NReporterIdentityTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             byte[] request = exchange.getRequestBody().readAllBytes();
-            paths.add(exchange.getRequestURI().getPath());
+            // The body first: whoever sees the path may read the body beside it.
             bodies.add(new String(request, StandardCharsets.UTF_8));
+            paths.add(exchange.getRequestURI().getPath());
             String response = exchange.getRequestURI().getPath().endsWith("/run/start")
                     ? "{\"runId\":\"run-mock\"}"
                     : "{\"ok\":true}";
@@ -82,6 +83,19 @@ class M00NReporterIdentityTest {
     private long countOf(String suffix) {
         synchronized (paths) {
             return paths.stream().filter(path -> path.endsWith(suffix)).count();
+        }
+    }
+
+    /** test/start is fire-and-forget, so it can still be on its way when the run has ended. */
+    private void awaitCount(String suffix, long expected) {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (countOf(suffix) < expected && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
         }
     }
 
@@ -123,6 +137,7 @@ class M00NReporterIdentityTest {
         reporter.completeTest("failed", new IllegalStateException("nope"), "uid-profile-1");
         reporter.endRun("finished");
 
+        awaitCount("/test/start", 2);
         assertEquals(2, countOf("/test/start"), "both tests must start");
         assertEquals(2, countOf("/test/complete"), "and both must complete: " + paths);
 

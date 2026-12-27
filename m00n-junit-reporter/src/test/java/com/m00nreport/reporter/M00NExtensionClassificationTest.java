@@ -7,13 +7,13 @@ import org.opentest4j.TestAbortedException;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * Whether a throwable that ended a test means the test was skipped or failed.
+ * Whether a test that JUnit calls ABORTED was skipped or failed.
  *
- * An abandoned assumption is a skip. The exception type alone cannot decide it: a retry
- * extension reports a failed ATTEMPT through TestAbortedException as well, so the cause and the
- * message are what separate the two.
+ * It gave up, so it was skipped, whatever it said and whatever caused it. The one exception is an
+ * attempt that a retry extension will repeat: its body failed, and only the extension calls it
+ * aborted. What the body threw is what separates the two.
  *
- * One copy of the rule, shared by the interceptor and the testAborted callback.
+ * The outcome of real tests, JUnit Pioneer's included, is checked in RunVerdictTest.
  */
 class M00NExtensionClassificationTest {
 
@@ -23,51 +23,55 @@ class M00NExtensionClassificationTest {
         // The exact shape Assumptions.assumeTrue(false, "reason") produces.
         var aborted = new TestAbortedException("Assumption failed: canonical skip");
 
-        assertEquals("skipped", M00NExtension.classifyThrowable(aborted));
+        assertEquals("skipped", M00NExtension.statusOfAborted(false, aborted));
     }
 
     @Test
     @DisplayName("an assumption with no message is still a skip")
     void bareAssumptionIsSkipped() {
-        assertEquals("skipped", M00NExtension.classifyThrowable(new TestAbortedException()));
+        assertEquals("skipped", M00NExtension.statusOfAborted(false, new TestAbortedException()));
     }
 
     @Test
-    @DisplayName("a retry attempt wrapped in TestAbortedException is a failure")
-    void wrappedFailureIsFailed() {
-        // JUnit Pioneer's @RetryingTest wraps the real failure, so the cause is the tell.
-        var wrapped = new TestAbortedException("attempt 1 failed",
-            new AssertionError("expected 2 but was 3"));
-
-        assertEquals("failed", M00NExtension.classifyThrowable(wrapped));
+    @DisplayName("a failure that another extension turned into an abort is a skip")
+    void wrappedFailureIsSkipped() {
+        // @ExpectedToFail does this, and the build stays green.
+        assertEquals("skipped",
+            M00NExtension.statusOfAborted(false, new AssertionError("expected 2 but was 3")));
+        assertEquals("skipped", M00NExtension.statusOfAborted(false,
+            new TestAbortedException("known bug", new AssertionError("expected 2 but was 3"))));
     }
 
     @Test
-    @DisplayName("an aborted exception whose message is not about an assumption is a failure")
-    void unrelatedMessageIsFailed() {
-        assertEquals("failed",
-            M00NExtension.classifyThrowable(new TestAbortedException("retry 2 of 3 did not pass")));
+    @DisplayName("an abort in words of its own is a skip")
+    void unrelatedMessageIsSkipped() {
+        // Assumptions.abort("no network") says nothing about an assumption.
+        assertEquals("skipped",
+            M00NExtension.statusOfAborted(false, new TestAbortedException("no network")));
     }
 
     @Test
-    @DisplayName("an ordinary assertion failure is a failure")
-    void assertionErrorIsFailed() {
-        assertEquals("failed", M00NExtension.classifyThrowable(new AssertionError("nope")));
+    @DisplayName("an attempt that failed and will be repeated is a failure")
+    void repeatedAttemptIsFailed() {
+        assertEquals("failed", M00NExtension.statusOfAborted(true, new AssertionError("nope")));
+        assertEquals("failed", M00NExtension.statusOfAborted(true,
+            new IllegalStateException("canonical thrown error")));
     }
 
     @Test
-    @DisplayName("any other exception is a failure")
-    void thrownExceptionIsFailed() {
-        assertEquals("failed",
-            M00NExtension.classifyThrowable(new IllegalStateException("canonical thrown error")));
+    @DisplayName("an attempt that gave up is a skip, because nothing repeats it")
+    void attemptThatGaveUpIsSkipped() {
+        assertEquals("skipped",
+            M00NExtension.statusOfAborted(true, new TestAbortedException("no network")));
     }
 
     @Test
-    @DisplayName("no throwable at all is a skip, not a failure")
-    void nullIsSkipped() {
-        // testAborted can be called with null. Defaulting to "failed" there would invent a failure
-        // out of an absence, which is the worse of the two ways to be wrong.
-        assertEquals("skipped", M00NExtension.classifyThrowable(null));
+    @DisplayName("a body that never ran failed nothing")
+    void nothingThrownIsSkipped() {
+        // @BeforeEach gave up. Defaulting to "failed" there would invent a failure out of an
+        // absence, which is the worse of the two ways to be wrong.
+        assertEquals("skipped", M00NExtension.statusOfAborted(true, null));
+        assertEquals("skipped", M00NExtension.statusOfAborted(false, null));
     }
 
     // --- a display name that is only an invocation index -------------------------
