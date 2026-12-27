@@ -14,6 +14,7 @@ import java.net.URL;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -68,6 +69,12 @@ public class M00NHttpClient {
      */
     private static final int CIRCUIT_BREAKER_THRESHOLD = 5;
 
+    /** Requests of one kind in the background at one time. */
+    static final int BACKGROUND_REQUESTS = 16;
+
+    /** The longest pause a server can ask for. Its request limit is counted per minute. */
+    private static final int MAX_PAUSE_SECONDS = 60;
+
     /** A bare media type: one token, a slash, one token, and nothing else. */
     private static final Pattern TYPE_SUBTYPE =
         Pattern.compile("[A-Za-z0-9!#$%&'*+.^_`|~-]+/[A-Za-z0-9!#$%&'*+.^_`|~-]+");
@@ -76,6 +83,10 @@ public class M00NHttpClient {
 
     private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
     private final AtomicBoolean circuitOpen = new AtomicBoolean(false);
+
+    // The pause a server asked for, shared by every request that is refused meanwhile
+    private long pausedUntil;
+    private boolean answeredSincePause = true;
 
     /** A server verdict that another attempt cannot change. */
     private static class PermanentException extends IOException {
@@ -106,12 +117,16 @@ public class M00NHttpClient {
         this.maxRetries = config.getMaxRetries();
         this.debug = config.isDebug();
         
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequestsPerHost(BACKGROUND_REQUESTS);
+        
         this.client = new OkHttpClient.Builder()
+            .dispatcher(dispatcher)
             .connectTimeout(Duration.ofSeconds(10))
             .readTimeout(Duration.ofMillis(config.getTimeout()))
             .writeTimeout(Duration.ofMillis(config.getTimeout()))
             .retryOnConnectionFailure(true)
-            .connectionPool(new ConnectionPool(5, 60, TimeUnit.SECONDS))
+            .connectionPool(new ConnectionPool(2 * BACKGROUND_REQUESTS, 60, TimeUnit.SECONDS))
             // The API key travels in X-API-Key. A client drops the standard Authorization header
             // when a redirect crosses to another host and keeps every custom one, so a followed
             // redirect would hand the key to whatever host the Location names. The ingest API does
@@ -147,8 +162,15 @@ public class M00NHttpClient {
     
     /**
      * POST JSON data without waiting for response (fire-and-forget).
+     *
+     * @return done once the request is out of the way, answered or not. It never fails.
      */
-    public void postAsync(String path, Object body) {
+    public CompletableFuture<Void> postAsync(String path, Object body) {
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        if (circuitOpen.get()) {
+            done.complete(null);
+            return done;
+        }
         String json = gson.toJson(body);
         if (debug) {
             log.debug("POST (async) {} - Body: {}", path, json);
@@ -165,6 +187,7 @@ public class M00NHttpClient {
         client.newCall(request).enqueue(new Callback() {
             @Override
             public void onFailure(Call call, IOException e) {
+                done.complete(null);
                 if (debug) {
                     log.warn("Async POST {} failed: {}", path, e.getMessage());
                 }
@@ -173,8 +196,10 @@ public class M00NHttpClient {
             @Override
             public void onResponse(Call call, Response response) {
                 response.close();
+                done.complete(null);
             }
         });
+        return done;
     }
     
     /**
@@ -319,49 +344,56 @@ public class M00NHttpClient {
             throw new IOException("Reporting disabled for this run after repeated failures");
         }
 
-        IOException lastException = null;
+        IOException lastException;
 
         // At least one attempt, whatever maxRetries says: a configured 0 reads as "try once, do
         // not retry", not "never contact the server".
         int attempts = Math.max(1, maxRetries);
-        for (int attempt = 1; attempt <= attempts; attempt++) {
-            try {
-                try (Response response = client.newCall(request).execute()) {
-                    String responseBody = response.body() != null ? response.body().string() : "{}";
+        int failedAttempts = 0;
+        while (true) {
+            long pause = 0;
+            try (Response response = client.newCall(request).execute()) {
+                String responseBody = response.body() != null ? response.body().string() : "{}";
 
-                    if (response.isSuccessful()) {
-                        if (debug) {
-                            log.debug("Response from {}: {}", path, responseBody);
-                        }
-                        consecutiveFailures.set(0);
-                        return asObject(responseBody);
+                if (response.isSuccessful()) {
+                    if (debug) {
+                        log.debug("Response from {}: {}", path, responseBody);
                     }
+                    consecutiveFailures.set(0);
+                    noteAnswer();
+                    return asObject(responseBody);
+                }
 
-                    throw classifyError(response.code(), responseBody);
+                lastException = classifyError(response.code(), responseBody);
+                if (!(lastException instanceof PermanentException)) {
+                    pause = pauseMillis(pauseSeconds(response.header("Retry-After")));
                 }
-            } catch (PermanentException e) {
-                // Ordered before the IOException handler below: a permanent verdict has to
-                // bypass the retry loop rather than be slept on and asked again.
-                if (e.fatal) {
-                    openCircuit(e.getMessage());
-                }
-                throw e;
             } catch (IOException e) {
                 lastException = e;
+            }
 
-                if (attempt < attempts) {
-                    long delay = Math.min(1000L * (1L << (attempt - 1)), 5000L);
-                    if (debug) {
-                        log.warn("Retry {}/{} for {} after {}ms: {}",
-                            attempt, attempts, path, delay, e.getMessage());
-                    }
-                    try {
-                        Thread.sleep(delay);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("Interrupted during retry", ie);
-                    }
+            // A permanent verdict has to bypass the retry loop rather than be slept on and asked again.
+            if (lastException instanceof PermanentException permanent) {
+                if (permanent.fatal) {
+                    openCircuit(permanent.getMessage());
                 }
+                throw permanent;
+            }
+
+            // A pause that the server asked for is no failed attempt.
+            if (pause == 0) {
+                if (++failedAttempts >= attempts) break;
+                pause = Math.min(1000L * (1L << (failedAttempts - 1)), 5000L);
+            }
+            if (debug) {
+                log.warn("Retry {}/{} for {} after {}ms: {}",
+                    failedAttempts, attempts, path, pause, lastException.getMessage());
+            }
+            try {
+                Thread.sleep(pause);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted during retry", ie);
             }
         }
 
@@ -370,13 +402,41 @@ public class M00NHttpClient {
             // Warned on the first failure rather than at the threshold: a suite shorter than
             // five calls against a dead server would otherwise say nothing at all.
             log.warn("[M00NReporter] Cannot reach the reporting service: {}. Tests continue regardless.",
-                lastException != null ? lastException.getMessage() : "unknown error");
+                lastException.getMessage());
         }
         if (failures >= CIRCUIT_BREAKER_THRESHOLD) {
             openCircuit(failures + " consecutive failures");
         }
 
-        throw lastException != null ? lastException : new IOException("Unknown error");
+        throw lastException;
+    }
+
+    /** The seconds in a Retry-After header, or 0 when it names none. The form with a date is not used. */
+    static int pauseSeconds(String retryAfter) {
+        try {
+            return retryAfter == null ? 0 : Math.max(0, Math.min(Integer.parseInt(retryAfter.trim()), MAX_PAUSE_SECONDS));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * How long to wait before a refused request is sent again, or 0 to count it as failed. A server
+     * that has answered nothing since the last pause is not limiting requests, it is down.
+     */
+    private synchronized long pauseMillis(int seconds) {
+        long now = System.nanoTime() / 1_000_000;
+        if (seconds == 0) return 0;
+        if (now < pausedUntil) return pausedUntil - now;
+        if (!answeredSincePause) return 0;
+        answeredSincePause = false;
+        pausedUntil = now + seconds * 1000L;
+        log.warn("[M00NReporter] The server takes no more requests for {}s. Results wait for it.", seconds);
+        return pausedUntil - now;
+    }
+
+    private synchronized void noteAnswer() {
+        answeredSincePause = true;
     }
 
     /**
@@ -451,7 +511,14 @@ public class M00NHttpClient {
         if (circuitOpen.compareAndSet(false, true)) {
             log.warn("[M00NReporter] Reporting disabled for the rest of this run ({}). Tests continue regardless.",
                 reason);
+            // What is still in the queue would only wait for its turn to fail.
+            client.dispatcher().queuedCalls().forEach(Call::cancel);
         }
+    }
+
+    /** True once the client has stopped asking. What is sent after that goes nowhere. */
+    boolean isGivenUp() {
+        return circuitOpen.get();
     }
     
     /**

@@ -35,6 +35,17 @@ public final class DynamicFixtures {
         }
     }
 
+    public static class ManyPass {
+        @TestFactory
+        Stream<DynamicTest> many() {
+            return IntStream.range(0, 200).mapToObj(i -> dynamicTest("case " + i, () -> { }));
+        }
+
+        @Test
+        void ordinary() {
+        }
+    }
+
     public static class OneFails {
         @TestFactory
         Stream<DynamicTest> many() {

@@ -453,6 +453,7 @@ without a binding on the test classpath.
 | `[M00NReporter] Failed to start run: ... did not answer a liveness probe either ...` | Nothing answers at `serverUrl`. Check the address, and that the machine running the tests can reach it. |
 | `[M00NReporter] Failed to start run: Permanent error: INVALID_API_KEY` | The key was rejected. `API_KEY_REQUIRED`, `INVALID_API_KEY_FORMAT` and `SUBSCRIPTION_INACTIVE` arrive in the same shape. None of them is retried. |
 | `[M00NReporter] Reporting disabled for the rest of this run ({}). Tests continue regardless.` | One of the four errors above, or five calls in a row that failed. The tests run on, unreported. |
+| `[M00NReporter] The server takes no more requests for {}s. Results wait for it.` | The organization sent more requests in a minute than the server accepts. The reporter waits, then sends the rest. Nothing is lost, and the build takes that much longer. |
 | `[M00NReporter] Attachment upload rejected: {}. Remaining uploads for this run may be skipped.` | HTTP 413, or the run hit its attachment quota. Attachments already uploaded are kept. |
 | `[M00NReporter] Attachment skipped: "..." (N MB) exceeds 200 MB limit` | Over the per-attachment ceiling. The factory returned `null` and nothing was uploaded. |
 | `[M00NReporter] No active test found for attachment: {}` | `attach` was called outside a running test. Use `attachToTest(testId, ...)`. |

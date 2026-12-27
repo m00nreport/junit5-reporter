@@ -171,6 +171,34 @@ class DynamicTestReportingTest {
     }
 
     @Test
+    @DisplayName("many dynamic tests are sent several at a time, each after its own start, all before run/end")
+    void manyDynamicTests() {
+        RecordedRun run = RecordedRun.slowly(20, DynamicFixtures.ManyPass.class);
+
+        assertEquals(201, run.results().size());
+        assertEquals(List.of(), run.unfinished());
+        assertEquals(0, run.sent("/test/complete").stream()
+                        .filter(body -> RecordedRun.strings(body.getAsJsonArray("titlePath")).contains("many()")
+                                && !"passed".equals(body.get("status").getAsString())).count());
+        // One at a time is what makes a factory of thousands take minutes.
+        assertTrue(run.mostResultsAtOnce() > 4, "at once: " + run.mostResultsAtOnce());
+        // The ordinary test does not wait for its start, as it never did.
+        assertTrue(run.earlyResults() <= 1, "before their start: " + run.earlyResults());
+        assertTrue(run.paths().lastIndexOf("/api/ingest/v2/test/complete")
+                < run.paths().indexOf("/api/ingest/v2/run/end"), "no result may miss the end of the run");
+        assertEquals("passed", run.verdict());
+    }
+
+    @Test
+    @DisplayName("a server that asks for a pause gets it, and loses no result")
+    void overTheRequestLimit() {
+        RecordedRun run = RecordedRun.limited(150, DynamicFixtures.ManyPass.class);
+
+        assertEquals(201, run.results().size());
+        assertEquals("passed", run.verdict());
+    }
+
+    @Test
     @DisplayName("a disabled reporter leaves the dynamic tests alone")
     void disabledReporter() {
         RecordedRun run = RecordedRun.disabled(DynamicFixtures.OneFails.class);

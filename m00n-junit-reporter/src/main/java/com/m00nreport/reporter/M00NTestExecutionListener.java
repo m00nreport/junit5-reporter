@@ -138,7 +138,7 @@ public class M00NTestExecutionListener implements TestExecutionListener {
             startMissedTest(current, test);
         }
         if (reporter.getActiveTest(key) != null) {
-            reporter.completeTest(switch (status) {
+            reporter.completeTestInBackground(switch (status) {
                 case SUCCESSFUL -> "passed";
                 case ABORTED -> "skipped";
                 case FAILED -> "failed";

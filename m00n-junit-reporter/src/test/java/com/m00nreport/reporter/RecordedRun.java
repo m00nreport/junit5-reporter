@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.platform.engine.discovery.DiscoverySelectors;
 import org.junit.platform.launcher.Launcher;
@@ -20,6 +21,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /**
@@ -43,6 +50,12 @@ final class RecordedRun {
 
     private final List<String> paths = Collections.synchronizedList(new ArrayList<>());
     private final List<JsonObject> bodies = Collections.synchronizedList(new ArrayList<>());
+    private final Set<String> answeredStarts = ConcurrentHashMap.newKeySet();
+    private final AtomicInteger earlyResults = new AtomicInteger();
+    private final AtomicInteger resultsAtOnce = new AtomicInteger();
+    private final AtomicInteger mostResultsAtOnce = new AtomicInteger();
+    private final AtomicInteger allowed = new AtomicInteger(Integer.MAX_VALUE);
+    private long delayMillis;
     private TestExecutionSummary summary;
 
     private RecordedRun() {
@@ -73,6 +86,21 @@ final class RecordedRun {
     /** The run opens, and every call after that is refused. */
     static RecordedRun refused(Class<?>... fixtures) {
         return new RecordedRun().execute(true, 500, AUTODETECT, List.<Class<?>[]>of(fixtures));
+    }
+
+    /** Every answer takes a while, as it does over a network, and many can be under way at once. */
+    static RecordedRun slowly(long delayMillis, Class<?>... fixtures) {
+        RecordedRun run = new RecordedRun();
+        run.delayMillis = delayMillis;
+        return run.execute(true, 200, AUTODETECT, List.<Class<?>[]>of(fixtures));
+    }
+
+    /** After this many requests the server refuses, for the second it names in Retry-After. */
+    static RecordedRun limited(int requests, Class<?>... fixtures) {
+        RecordedRun run = new RecordedRun();
+        run.delayMillis = 1;
+        run.allowed.set(requests);
+        return run.execute(true, 200, AUTODETECT, List.<Class<?>[]>of(fixtures));
     }
 
     private RecordedRun execute(boolean enabled, int status, Map<String, String> parameters,
@@ -109,15 +137,23 @@ final class RecordedRun {
     private HttpServer startServer(int status) {
         try {
             HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            if (delayMillis > 0) {
+                server.setExecutor(Executors.newCachedThreadPool());
+            }
             server.createContext("/", exchange -> {
                 String path = exchange.getRequestURI().getPath();
                 String request = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                if (allowed.getAndDecrement() <= 0) {
+                    refuseForASecond(exchange);
+                    return;
+                }
                 boolean opening = path.endsWith("/run/start");
                 synchronized (paths) {
                     paths.add(path);
                     bodies.add(request.isEmpty() ? new JsonObject()
                             : JsonParser.parseString(request).getAsJsonObject());
                 }
+                takeAWhile(path, request);
                 byte[] payload = (opening ? "{\"runId\":\"run-mock\"}" : "{\"ok\":true}")
                         .getBytes(StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(opening ? 200 : status, payload.length);
@@ -129,6 +165,41 @@ final class RecordedRun {
             return server;
         } catch (IOException e) {
             throw new IllegalStateException(e);
+        }
+    }
+
+    private void refuseForASecond(HttpExchange exchange) throws IOException {
+        // The first refused request starts the second after which everything is allowed again.
+        if (allowed.get() == -1) {
+            CompletableFuture.delayedExecutor(900, TimeUnit.MILLISECONDS)
+                    .execute(() -> allowed.set(Integer.MAX_VALUE));
+        }
+        exchange.getResponseHeaders().add("Retry-After", "1");
+        exchange.sendResponseHeaders(500, -1);
+        exchange.close();
+    }
+
+    private void takeAWhile(String path, String request) {
+        if (delayMillis == 0) {
+            return;
+        }
+        boolean result = path.endsWith("/test/complete");
+        String testId = path.contains("/test/") ? testId(JsonParser.parseString(request).getAsJsonObject()) : "";
+        if (result) {
+            mostResultsAtOnce.accumulateAndGet(resultsAtOnce.incrementAndGet(), Math::max);
+            if (!answeredStarts.contains(testId)) {
+                earlyResults.incrementAndGet();
+            }
+        }
+        try {
+            Thread.sleep(delayMillis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (result) {
+            resultsAtOnce.decrementAndGet();
+        } else if (path.endsWith("/test/start")) {
+            answeredStarts.add(testId);
         }
     }
 
@@ -164,6 +235,16 @@ final class RecordedRun {
             }
         }
         return found;
+    }
+
+    /** How many test/complete requests the server had at one time. */
+    int mostResultsAtOnce() {
+        return mostResultsAtOnce.get();
+    }
+
+    /** The results that arrived before the test/start of their test was answered. */
+    int earlyResults() {
+        return earlyResults.get();
     }
 
     /** Every result as "status: suite > test", sorted, with "#n" behind a retry. */

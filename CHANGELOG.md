@@ -13,11 +13,13 @@ A launch now looks the way the build does, neither better nor worse. No title of
 
 ### Fixed
 - A failure that belongs to no test is now a failed result with JUnit's own exception, instead of nothing at all under a launch that said "passed" or "finished". A class whose `@BeforeAll` or `@AfterAll` throws gets `Class setup failed` or `Class teardown failed` beside its tests. A method whose `@MethodSource` throws is reported under its own name, and a global resource that fails to close under the name of the engine.
-- `@TestFactory`: every dynamic test is a result of its own, below the name of the factory, with dynamic containers as levels in between. Steps and attachments made in a dynamic test belong to it. The factory used to be opened as a test that nothing completed, which made every launch with one red and left its dynamic tests out.
+- `@TestFactory`: every dynamic test is a result of its own, below the name of the factory, with dynamic containers as levels in between. Steps and attachments made in a dynamic test belong to it. The factory used to be opened as a test that nothing completed, which made every launch with one red and left its dynamic tests out. Results of dynamic tests are sent in the background, several at a time, and all of them before the launch ends, so a factory of thousands does not wait for the network.
 - The status of a launch is JUnit's own verdict. A test that passed on its retry no longer fails the launch, and a failure is never missed: neither one that has no test, nor one in a class the extension does not watch, nor one of two invocations that share a display name.
 - The status of a test is JUnit's own as well. `Assumptions.abort("...")` and JUnit Pioneer's `@ExpectedToFail` are skipped with their reason, and a test whose exception an extension handled is passed. All three used to be failed, in a build that was green. An attempt that `@RetryingTest` repeats stays failed with its error, because that is what makes a test flaky.
 - Every failed test is reported. One that failed before `@BeforeEach`, in the constructor of its class or while JUnit prepared its extensions, was left out, and so was one in a class or an engine that the extension does not watch.
 - Tests that a test runs inside itself, with a `Launcher` or `EngineTestKit` of its own, are no longer reported into the launch, and no longer close it. Fixtures that fail on purpose used to turn it red.
+- A server that asks for a pause with `Retry-After`, because it accepts only so many requests a minute, gets it: the reporter waits up to a minute and sends the rest. It used to count the refusals as failures and give up on the launch.
+- Once the reporter has given up on a server it sends nothing more. The starts of the remaining tests used to queue up all the same.
 - A test that leaves its thread interrupted is reported. Its result was never sent, and the launch showed it as failed.
 
 ### Changed
