@@ -185,7 +185,7 @@ working directory.
 | `m00n.serverUrl` | `M00N_SERVER_URL` | none | Required. Unset, the reporter disables itself and the suite runs unreported. |
 | `m00n.apiKey` | `M00N_API_KEY` | none | Required. Identifies both organization and project. |
 | `m00n.enabled` | `M00N_ENABLED` | `true` | Only the exact value `false`, in any case, disables it. Anything else, a typo included, leaves it on. |
-| `m00n.launch` | `M00N_LAUNCH` | `Playwright Java Tests` | Title on the launch card. |
+| `m00n.launch` | `M00N_LAUNCH` | `Playwright Java Tests` | The name of the launch. |
 | `m00n.tags` | `M00N_TAGS` | none | Comma-separated. Blank entries are dropped. |
 | `m00n.debug` | `M00N_DEBUG` | `false` | Logs request bodies and responses at DEBUG level. |
 | `m00n.timeout` | `M00N_TIMEOUT` | `30000` | HTTP timeout in ms. An unparseable value falls back to the default. |
@@ -194,9 +194,7 @@ working directory.
 
 ### Attributes
 
-`m00n.attribute.<name>` attaches metadata to the run. The dashboard renders two keys specially on the
-launch card, `branch` and `triggered_by`. Any other key is stored on the run and readable through the
-API.
+`m00n.attribute.<name>` attaches metadata to the run. It stands under the name of the launch.
 
 ```properties
 m00n.attribute.environment=staging
@@ -252,7 +250,7 @@ public class LoginPage {
 }
 ```
 
-`{username}` resolves by parameter name, which needs compilation with `-parameters`. `{0}` and `{1}`
+`{username}` resolves by parameter name, which needs debug information in the classes (`-g`, the default in Gradle and Maven). `{0}` and `{1}`
 resolve by position and always work. A step that throws is reported failed with its stack trace, and
 the exception propagates unchanged.
 
