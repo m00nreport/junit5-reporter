@@ -20,6 +20,7 @@ A launch now looks the way the build does, neither better nor worse. No title of
 - Tests that a test runs inside itself, with a `Launcher` or `EngineTestKit` of its own, are no longer reported into the launch, and no longer close it. Fixtures that fail on purpose used to turn it red.
 - A server that asks for a pause with `Retry-After`, because it accepts only so many requests a minute, gets it: the reporter waits up to a minute and sends the rest. It used to count the refusals as failures and give up on the launch.
 - Once the reporter has given up on a server it sends nothing more. The starts of the remaining tests used to queue up all the same.
+- A step added with `addStep` and never completed ends with its test, instead of showing as running for good.
 - A test that leaves its thread interrupted is reported. Its result was never sent, and the launch showed it as failed.
 
 ### Changed
