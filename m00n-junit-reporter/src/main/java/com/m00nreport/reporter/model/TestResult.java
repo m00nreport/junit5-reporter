@@ -5,6 +5,7 @@ import com.m00nreport.reporter.M00NReporter;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
@@ -79,6 +80,14 @@ public class TestResult {
      * @param actualClassName Full class name for file path (e.g., com.example.MyTest)
      */
     public void start(String runId, String suiteDisplayName, String testDisplayName, String actualClassName) {
+        start(runId, suiteDisplayName, Collections.singletonList(testDisplayName), actualClassName);
+    }
+
+    /**
+     * The same for a test that stands deeper than its class, such as a dynamic test: every title
+     * below the suite is a segment of its own.
+     */
+    public void start(String runId, String suiteDisplayName, List<String> titles, String actualClassName) {
         this.runId = runId;
         this.startTimeMs = System.currentTimeMillis();
         this.startedAt = Instant.now().toString();
@@ -96,7 +105,9 @@ public class TestResult {
         this.titlePath.add("");                                        // [1] shard (empty)
         this.titlePath.add(this.filePath != null ? this.filePath : ""); // [2] file path
         this.titlePath.add(suiteDisplayName != null ? suiteDisplayName : ""); // [3] suite
-        this.titlePath.add(testDisplayName != null ? testDisplayName : "");   // [4] test
+        for (String title : titles) {
+            this.titlePath.add(title != null ? title : "");            // [4] test, [5...] deeper
+        }
     }
     
     public void end(String status, Throwable error) {

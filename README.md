@@ -21,6 +21,9 @@ anywhere works unchanged.
 - `@TestCaseId` links an autotest to manual cases: one case, several cases, or one case per
   invocation of a `@ParameterizedTest`.
 - Retry tracking for JUnit Pioneer's `@RetryingTest`, each attempt reported as its own attempt.
+- Every dynamic test of a `@TestFactory` is a result of its own, below the name of its factory.
+- The launch is failed whenever JUnit fails the build. A `@BeforeAll`, a `@MethodSource` or a global
+  hook that throws is a failed result too, so a red launch says why it is red.
 - Playwright screenshots and traces on failure, captured before your `@AfterEach` closes the
   browser, with no code in your tests.
 - A reporting failure never fails your suite. Every reporter call site catches its own errors.
@@ -318,6 +321,7 @@ void oneCasePerInvocation(String input) { }
 | `@TestCaseId("A, B, C")` | `@Test` | All three cases link to that one test. |
 | `@TestCaseId(parametrized = true, value = "A, B, C")` | `@ParameterizedTest` | Invocation K links to value K. |
 | `@TestCaseId("N")` | `@ParameterizedTest` | The same case links to every invocation. |
+| `@TestCaseId("N")` | `@TestFactory` | The same case links to every dynamic test. |
 | `@TestCaseId("N")` | a class | Applies to every method that has no annotation of its own. |
 
 A method-level annotation replaces the class-level one outright; the two are never merged. Two
@@ -393,6 +397,28 @@ reported as separate tests rather than as retries of one.
 
 The reporter's own `@Retry` annotation is deprecated and has no effect. Do not use it.
 
+## Failures Outside Tests
+
+Some failures belong to no test. JUnit fails the build for them, so each becomes one failed result
+with the exception JUnit reported:
+
+| What failed | Where it appears |
+|---|---|
+| `@BeforeAll`, or the constructor of a `PER_CLASS` class | `Class setup failed`, beside the tests of that class |
+| `@AfterAll` | `Class teardown failed`, beside the tests of that class |
+| A `@MethodSource` or another argument provider | The name of the test method |
+| A `@TestFactory` method, or a dynamic container | The name of the factory or the container |
+| A hook around the whole run, such as a resource in the root store that fails to close | `JUnit Jupiter`, then `Setup failed` or `Teardown failed` |
+
+These titles are the same on every run, so a failing hook has a history like any test.
+
+A `@TestFactory` method is not a test itself. Its dynamic tests are listed below its name, with every
+`dynamicContainer` as one more level, and a step made in a dynamic test belongs to that test.
+
+The status of the launch is JUnit's own: failed when a test or anything in the table failed. An
+attempt that `@RetryingTest` repeated does not count, only the last one does. Known Limitations
+names the cases where a result is stricter than JUnit.
+
 ## What Gets Sent
 
 To `serverUrl`: the launch name, tags and attributes; per test the display name and title path, the
@@ -420,6 +446,7 @@ without a binding on the test classpath.
 | `[M00NReporter] No active test found for attachment: {}` | `attach` was called outside a running test. Use `attachToTest(testId, ...)`. |
 | Nothing at all in the console | No SLF4J binding on the test classpath. |
 | A launch appears with no tests in it | `junit-platform.properties` is missing, or does not enable extension auto-detection. The run-level listener opened the launch; the per-test extension never registered. |
+| A launch is failed and every test in it passed | JUnit failed a test this reporter does not list: one in a class without the extension (see Quick Start), or one that runs on another engine, such as JUnit 4 tests on Vintage. The output of the build names it. |
 | `@Step` methods produce no steps | The AspectJ agent is not attached. Check that `-javaagent` reached the test JVM. |
 
 ## Known Limitations
@@ -442,6 +469,15 @@ takes precedence over it:
     <root level="INFO"><appender-ref ref="CONSOLE"/></root>
 </configuration>
 ```
+
+A dynamic test gets no automatic screenshot or trace. `M00NReporter.getInstance().attach(...)` works
+inside one.
+
+A test counts as failed when its body throws, even if JUnit then lets it off: `Assumptions.abort` with
+a message of your own, JUnit Pioneer's `@ExpectedToFail`, or an extension that handles the exception.
+The launch is red although the build is green. `Assumptions.assumeTrue` is reported as skipped.
+
+A JVM that is killed leaves its launch running, because nothing is left to close it.
 
 Attributes cannot be driven from CI without writing the value into `m00n.properties`, as described
 under Configuration.

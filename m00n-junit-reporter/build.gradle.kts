@@ -52,6 +52,8 @@ dependencies {
     testImplementation("org.junit.platform:junit-platform-launcher")
     testImplementation("org.junit.platform:junit-platform-testkit")
     testImplementation("ch.qos.logback:logback-classic:1.5.38")
+    // Real retries: how @RetryingTest ends a failed attempt is what the reporter has to read.
+    testImplementation("org.junit-pioneer:junit-pioneer:2.3.0")
 }
 
 tasks.test {

@@ -13,6 +13,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * M00N Reporter - Sends test results to M00N Report dashboard.
@@ -46,9 +47,12 @@ public class M00NReporter {
     private volatile String runId;
     private volatile boolean runStarted = false;
     private volatile boolean runEnded = false;
+    private final AtomicReference<Object> runOwner = new AtomicReference<>();
     
     // Test tracking (thread-safe)
     private final ConcurrentMap<String, TestResult> activeTests = new ConcurrentHashMap<>();
+    // Two callbacks can carry the end of one test; the second must not report it again.
+    private final Set<String> completedKeys = ConcurrentHashMap.newKeySet();
     private final AtomicInteger totalTests = new AtomicInteger(0);
     private final AtomicInteger completedTests = new AtomicInteger(0);
     
@@ -133,6 +137,18 @@ public class M00NReporter {
         return enabled && httpClient != null;
     }
     
+    /**
+     * Gives the run to one listener. A launcher used inside a test brings a listener of its own,
+     * and what fails in there is the business of that test.
+     */
+    boolean claimRun(Object listener) {
+        return runOwner.compareAndSet(null, listener) || runOwner.get() == listener;
+    }
+
+    void releaseRun(Object listener) {
+        runOwner.compareAndSet(listener, null);
+    }
+
     /**
      * Start a new test run.
      */
@@ -237,6 +253,7 @@ public class M00NReporter {
         runEnded = false;
         runId = null;
         activeTests.clear();
+        completedKeys.clear();
         pendingUploads.clear();
         
         // Reset all counters
@@ -289,6 +306,12 @@ public class M00NReporter {
      */
     public TestResult startTest(String suiteDisplayName, String testDisplayName, String actualClassName,
                                 int retry, String key) {
+        return startTest(suiteDisplayName, Collections.singletonList(testDisplayName), actualClassName, retry, key);
+    }
+
+    /** The same for a test that stands deeper than its class: every title is a segment. */
+    TestResult startTest(String suiteDisplayName, List<String> titles, String actualClassName,
+                         int retry, String key) {
         if (!enabled || !runStarted) return null;
         
         testsStarted.incrementAndGet(); // Count actual test executions
@@ -297,7 +320,7 @@ public class M00NReporter {
         }
         
         TestResult result = new TestResult();
-        result.start(runId, suiteDisplayName, testDisplayName, actualClassName);
+        result.start(runId, suiteDisplayName, titles, actualClassName);
         result.setRetry(retry); // Set retry BEFORE sending to API
         
         activeTests.put(key, result);
@@ -331,6 +354,7 @@ public class M00NReporter {
             log.warn("[M00NReporter] No active test found for: {}", key);
             return;
         }
+        completedKeys.add(key);
         
         result.end(status, error);
         completedTests.incrementAndGet();
@@ -409,6 +433,11 @@ public class M00NReporter {
      */
     public TestResult getActiveTest(String key) {
         return activeTests.get(key);
+    }
+
+    /** True once the test under this key was completed in the current run. */
+    boolean isCompleted(String key) {
+        return completedKeys.contains(key);
     }
     
     /**
@@ -684,7 +713,7 @@ public class M00NReporter {
         return runId;
     }
     
-    // Statistics getters for M00NTestExecutionListener
+    // Counters of attempts, not of tests: a retried failure counts here and fails no launch
     public int getTestsPassed() {
         return testsPassed.get();
     }

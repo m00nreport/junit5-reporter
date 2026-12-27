@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A failure that belongs to no test is now a failed result with JUnit's own exception, instead of nothing at all under a launch that said "passed" or "finished". A class whose `@BeforeAll` or `@AfterAll` throws gets `Class setup failed` or `Class teardown failed` beside its tests. A method whose `@MethodSource` throws is reported under its own name, and a global resource that fails to close under the name of the engine.
+- `@TestFactory`: every dynamic test is a result of its own, below the name of the factory, with dynamic containers as levels in between. Steps and attachments made in a dynamic test belong to it. The factory used to be opened as a test that nothing completed, which made every launch with one red and left its dynamic tests out.
+- The status of a launch is JUnit's own verdict. A test that passed on its retry no longer fails the launch, and a failure is never missed: neither one that has no test, nor one in a class the extension does not watch, nor one of two invocations that share a display name.
+- A test that fails before `@BeforeEach`, for example in the constructor of its class, is reported as failed. It was left out.
+- A JUnit `Launcher` started inside a test no longer closes the run around it.
+
+No title of an ordinary test has changed, so its history continues.
+
 ### Security
 - The client no longer follows HTTP redirects. The project API key travels in `X-API-Key`, a custom header, and a client drops only the standard `Authorization` header when a redirect crosses to another host, so a redirect from the configured server could have delivered the key to any host it named. The ingest API does not redirect, so one is now reported as an error instead.
 - An attachment's content type is sent only when it is a plain `type/subtype`; anything else uploads as `application/octet-stream`, which is what the server records for a part that declares no type. A quoted parameter value may hold a CR or LF, which ends the multipart part header and injects a line into an authenticated upload. Attachment names were already safe: OkHttp percent-encodes CR, LF and `"` in a part filename.
