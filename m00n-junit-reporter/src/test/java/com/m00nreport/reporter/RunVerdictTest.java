@@ -1,5 +1,6 @@
 package com.m00nreport.reporter;
 
+import com.google.gson.JsonObject;
 import com.m00nreport.reporter.fixtures.ContainerFixtures;
 import com.m00nreport.reporter.fixtures.VerdictFixtures;
 import org.junit.jupiter.api.DisplayName;
@@ -13,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * The status in run/end is JUnit's own verdict, neither better nor worse.
+ * Every status is JUnit's own verdict, neither better nor worse: that of a test and that of the run.
  *
  * <p>Retries are real @RetryingTest retries: how JUnit Pioneer ends a failed attempt is what tells
  * it from a failed test.</p>
@@ -46,7 +47,118 @@ class RunVerdictTest {
         assertEquals(List.of(
                 "failed: NeverRecovers > Broken",
                 "failed: NeverRecovers > Broken #1"), run.results());
+        // The error of the test, not the sentence JUnit Pioneer wraps around it.
+        for (JsonObject attempt : run.sent("/test/complete")) {
+            assertEquals("every attempt", RecordedRun.message(attempt));
+        }
         assertEquals("failed", run.verdict());
+    }
+
+    @Test
+    @DisplayName("an attempt that its teardown failed names the teardown, not the repeated body")
+    void teardownOfAnAttempt() {
+        RecordedRun run = RecordedRun.of(VerdictFixtures.RetryWithBadTeardown.class);
+
+        assertEquals(2, run.summary().getTestsFailedCount(), "the premise: JUnit failed both");
+        List<JsonObject> attempts = run.sent("/test/complete");
+        assertEquals("the teardown", RecordedRun.message(attempts.get(0)));
+        assertEquals("the body", RecordedRun.message(attempts.get(1)));
+        assertEquals("failed", run.verdict());
+    }
+
+    @Test
+    @DisplayName("a retry that gives up is skipped, and the attempt before it stays failed")
+    void retryGivesUp() {
+        RecordedRun run = RecordedRun.of(VerdictFixtures.RetryGivesUp.class);
+
+        assertFalse(run.junitFailed(), "the premise: JUnit calls this build green");
+        assertEquals(List.of(
+                "failed: RetryGivesUp > Flaky",
+                "skipped: RetryGivesUp > Flaky #1"), run.results());
+        assertEquals("finished", run.verdict());
+
+        List<JsonObject> attempts = run.sent("/test/complete");
+        assertEquals("first attempt", RecordedRun.message(attempts.get(0)));
+        assertEquals("no database any more", RecordedRun.message(attempts.get(1)));
+    }
+
+    @Test
+    @DisplayName("a test that gave up is skipped with its reason, whatever words it uses")
+    void givesUp() {
+        RecordedRun run = RecordedRun.of(VerdictFixtures.GivesUp.class);
+
+        assertFalse(run.junitFailed(), "the premise: JUnit calls this build green");
+        assertEquals(List.of(
+                "skipped: GivesUp > aborts()",
+                "skipped: GivesUp > abortsWithACause()",
+                "skipped: GivesUp > assumes()"), run.results());
+        assertEquals("Assumption failed: no network", RecordedRun.message(run.result("assumes()")));
+        assertEquals("no database", RecordedRun.message(run.result("aborts()")));
+        assertEquals("no license", RecordedRun.message(run.result("abortsWithACause()")));
+
+        // Nothing repeats an attempt whose @BeforeEach gave up, retrying test or not.
+        RecordedRun setup = RecordedRun.of(VerdictFixtures.SetupGivesUp.class);
+        assertFalse(setup.junitFailed());
+        assertEquals(List.of("skipped: SetupGivesUp > Never runs"), setup.results());
+    }
+
+    @Test
+    @DisplayName("a test that is expected to fail is skipped while it does, and failed once it passes")
+    void expectedToFail() {
+        RecordedRun run = RecordedRun.of(VerdictFixtures.KnownBug.class);
+
+        assertEquals(List.of("failed: KnownBug > fixed()", "skipped: KnownBug > broken()"), run.results());
+        assertEquals("ticket 42 is open", RecordedRun.message(run.result("broken()")));
+        assertTrue(run.result("broken()").getAsJsonObject("error").get("stack").getAsString()
+                .contains("still broken"), "the known failure stays readable");
+        assertEquals("failed", run.verdict());
+    }
+
+    @Test
+    @DisplayName("an exception that an extension handled is what the extension made of it")
+    void handledByAnExtension() {
+        RecordedRun run = RecordedRun.of(VerdictFixtures.Forgiven.class);
+
+        assertEquals(1, run.summary().getTestsFailedCount(), "the premise: only one test failed");
+        assertEquals(List.of(
+                "failed: Forgiven > broken()",
+                "passed: Forgiven > forgiven()",
+                "skipped: Forgiven > abandoned()"), run.results());
+        assertEquals("abandoned by an extension", RecordedRun.message(run.result("abandoned()")));
+    }
+
+    @Test
+    @DisplayName("a test that JUnit failed after its body is never passed")
+    void failedAfterwards() {
+        RecordedRun run = RecordedRun.of(VerdictFixtures.FailedAfterwards.class);
+
+        assertEquals(List.of("failed: FailedAfterwards > bodyPasses()"), run.results());
+        assertEquals("leaked a connection", RecordedRun.message(run.result("bodyPasses()")));
+    }
+
+    @Test
+    @DisplayName("a dynamic test follows JUnit as well, whatever an extension around it decides")
+    void dynamicTestUnderAnotherExtension() {
+        RecordedRun run = RecordedRun.with(Map.of(), VerdictFixtures.Overruled.class);
+
+        assertEquals(1, run.summary().getTestsFailedCount());
+        assertEquals(List.of(
+                "failed: Overruled > many() > condemned",
+                "passed: Overruled > many() > forgiven"), run.results());
+        assertEquals("condemned by an extension", RecordedRun.message(run.result("condemned")));
+        assertEquals(List.of(), run.unfinished());
+        assertEquals("failed", run.verdict());
+    }
+
+    @Test
+    @DisplayName("an extension registered both ways reports every test once")
+    void registeredTwice() {
+        RecordedRun run = RecordedRun.of(VerdictFixtures.RegisteredTwice.class);
+
+        assertEquals(List.of(
+                "failed: RegisteredTwice > broken()",
+                "passed: RegisteredTwice > ok()"), run.results());
+        assertEquals(List.of(), run.unfinished());
     }
 
     @Test

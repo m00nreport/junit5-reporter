@@ -132,10 +132,8 @@ class TeardownOutcomeTest {
     }
 
     @Test
-    @DisplayName("a failing body is still reported once, from the interceptor")
+    @DisplayName("a failing body is reported once")
     void aFailingBodyIsStillReportedOnce() {
-        // The failure path must keep reporting inside the interceptor: a retry extension catches
-        // the throw one frame up, and past that point there is no attempt left to report.
         run(TeardownFixtures.FailingBody.class);
 
         assertEquals("failed", reportedStatus());

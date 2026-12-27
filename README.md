@@ -416,8 +416,11 @@ A `@TestFactory` method is not a test itself. Its dynamic tests are listed below
 `dynamicContainer` as one more level, and a step made in a dynamic test belongs to that test.
 
 The status of the launch is JUnit's own: failed when a test or anything in the table failed. An
-attempt that `@RetryingTest` repeated does not count, only the last one does. Known Limitations
-names the cases where a result is stricter than JUnit.
+attempt that `@RetryingTest` repeated does not count, only the last one does.
+
+So is the status of every test. One that gave up through `Assumptions`, or that JUnit Pioneer's
+`@ExpectedToFail` let off, is skipped, with the reason. One whose exception an extension handled is
+passed, and one that an extension failed after its body is failed.
 
 ## What Gets Sent
 
@@ -472,10 +475,6 @@ takes precedence over it:
 
 A dynamic test gets no automatic screenshot or trace. `M00NReporter.getInstance().attach(...)` works
 inside one.
-
-A test counts as failed when its body throws, even if JUnit then lets it off: `Assumptions.abort` with
-a message of your own, JUnit Pioneer's `@ExpectedToFail`, or an extension that handles the exception.
-The launch is red although the build is green. `Assumptions.assumeTrue` is reported as skipped.
 
 A JVM that is killed leaves its launch running, because nothing is left to close it.
 

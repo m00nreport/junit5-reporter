@@ -51,8 +51,6 @@ public class M00NReporter {
     
     // Test tracking (thread-safe)
     private final ConcurrentMap<String, TestResult> activeTests = new ConcurrentHashMap<>();
-    // Two callbacks can carry the end of one test; the second must not report it again.
-    private final Set<String> completedKeys = ConcurrentHashMap.newKeySet();
     private final AtomicInteger totalTests = new AtomicInteger(0);
     private final AtomicInteger completedTests = new AtomicInteger(0);
     
@@ -253,7 +251,6 @@ public class M00NReporter {
         runEnded = false;
         runId = null;
         activeTests.clear();
-        completedKeys.clear();
         pendingUploads.clear();
         
         // Reset all counters
@@ -354,7 +351,6 @@ public class M00NReporter {
             log.warn("[M00NReporter] No active test found for: {}", key);
             return;
         }
-        completedKeys.add(key);
         
         result.end(status, error);
         completedTests.incrementAndGet();
@@ -433,11 +429,6 @@ public class M00NReporter {
      */
     public TestResult getActiveTest(String key) {
         return activeTests.get(key);
-    }
-
-    /** True once the test under this key was completed in the current run. */
-    boolean isCompleted(String key) {
-        return completedKeys.contains(key);
     }
     
     /**

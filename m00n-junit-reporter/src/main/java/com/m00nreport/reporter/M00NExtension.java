@@ -6,6 +6,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.extension.*;
 import org.junit.platform.commons.support.AnnotationSupport;
+import org.opentest4j.MultipleFailuresError;
+import org.opentest4j.TestAbortedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -28,7 +30,7 @@ import java.util.regex.Pattern;
  *   <li>Automatic test lifecycle tracking</li>
  *   <li>Retry detection (for @RetryingTest)</li>
  *   <li>Thread-safe parallel execution</li>
- *   <li>Catches intermediate retry failures via InvocationInterceptor</li>
+ *   <li>Every test, and every attempt of a retried one, ends the way JUnit ended it</li>
  *   <li>Reports every dynamic test of a @TestFactory; the factory itself is no test</li>
  * </ul>
  */
@@ -117,10 +119,7 @@ public class M00NExtension implements
         M00NPlaywright.clear();  // Clean up Playwright registrations
     }
     
-    /**
-     * Intercept test method execution to catch results BEFORE JUnit Pioneer's retry logic.
-     * This ensures each retry attempt is properly reported, not just the final result.
-     */
+    /** Watches the body of a test: what it throws, and the page as it was at that moment. */
     @Override
     public void interceptTestMethod(Invocation<Void> invocation,
                                     ReflectiveInvocationContext<Method> invocationContext,
@@ -128,10 +127,7 @@ public class M00NExtension implements
         interceptTest(invocation, extensionContext);
     }
     
-    /**
-     * Intercept test template method execution (for @RetryingTest, @ParameterizedTest, etc.).
-     * This ensures each retry attempt is properly reported.
-     */
+    /** The same for one invocation of a @RetryingTest, @ParameterizedTest and the like. */
     @Override
     public void interceptTestTemplateMethod(Invocation<Void> invocation,
                                             ReflectiveInvocationContext<Method> invocationContext,
@@ -140,8 +136,8 @@ public class M00NExtension implements
     }
     
     /**
-     * Reports one dynamic test of a @TestFactory. No @BeforeEach, @AfterEach or TestWatcher runs
-     * around it, so its whole life is here: the end of the body is the end of the test.
+     * Opens a result for one dynamic test of a @TestFactory, so that its steps find it. JUnit has
+     * no TestWatcher for dynamic tests: the listener hears how it ended and completes it.
      *
      * <p>JUnit 6 has only this form of the method, and drops the one without the invocation
      * context without a word: an override of it would simply never be called.</p>
@@ -150,26 +146,18 @@ public class M00NExtension implements
     public void interceptDynamicTest(Invocation<Void> invocation,
                                      DynamicTestInvocationContext invocationContext,
                                      ExtensionContext extensionContext) throws Throwable {
-        if (!startDynamicTest(extensionContext)) {
-            invocation.proceed();
-            return;
-        }
-        
+        startDynamicTest(extensionContext);
         try {
             invocation.proceed();
-        } catch (Throwable t) {
-            // Nothing retries a dynamic test, so an abort always means that it gave up.
-            finishDynamicTest(extensionContext,
-                t instanceof org.opentest4j.TestAbortedException ? "skipped" : "failed", t);
-            throw t;
+        } finally {
+            M00NStep.clearCurrentTest();
         }
-        finishDynamicTest(extensionContext, "passed", null);
     }
     
-    private boolean startDynamicTest(ExtensionContext context) {
+    private void startDynamicTest(ExtensionContext context) {
         try {
             M00NReporter reporter = M00NReporter.getInstance();
-            if (!reporter.isEnabled()) return false;
+            if (!reporter.isEnabled()) return;
             
             // From the test up to its factory: dynamic containers are segments in between.
             LinkedList<String> titles = new LinkedList<>();
@@ -183,23 +171,11 @@ public class M00NExtension implements
             
             TestResult result = reporter.startTest(
                 suiteTitle(testClass), titles, testClass.getName(), 0, context.getUniqueId());
-            if (result == null) return false;
-            
-            M00NStep.setCurrentTest(result);
-            return true;
+            if (result != null) {
+                M00NStep.setCurrentTest(result);
+            }
         } catch (Exception e) {
             log.warn("[M00NExtension] startDynamicTest failed: {}", e.getMessage());
-            return false;
-        }
-    }
-    
-    private void finishDynamicTest(ExtensionContext context, String status, Throwable error) {
-        try {
-            M00NReporter.getInstance().completeTest(status, error, context.getUniqueId());
-        } catch (Exception e) {
-            log.warn("[M00NExtension] finishDynamicTest failed: {}", e.getMessage());
-        } finally {
-            M00NStep.clearCurrentTest();
         }
     }
     
@@ -226,25 +202,18 @@ public class M00NExtension implements
         
         try {
             invocation.proceed();
-            // A returned body is not a passed test yet: @AfterEach has not run, and a failing
-            // teardown fails the test as far as JUnit and the exit code are concerned. The pass
-            // is left to the TestWatcher callbacks below, which fire after every teardown with
-            // the outcome JUnit settled on, and which also see an @Step recorded in @AfterEach.
-            //
-            // The failure path still reports from here: a retry extension catches the throw one
-            // frame up, and past that point there is no attempt left to report.
+            // A returned body is not a passed test yet, and a thrown one not a failed test: @AfterEach
+            // and the other extensions come after this. The TestWatcher callbacks below hear what
+            // JUnit made of it all, for every attempt of a retried test too, and report it.
         } catch (Throwable t) {
-            // Mark test as failed
+            testResult.setThrown(t);
             M00NStep.markFailed();
             
             // CAPTURE PLAYWRIGHT ARTIFACTS IMMEDIATELY - before any @AfterEach runs!
             // This is critical when customers have their own extensions that close the context
             capturePlaywrightArtifacts(testResult, extensionContext);
             
-            // Reported here, before a retry extension catches the throw. Classified rather than
-            // assumed failed: an abandoned assumption is a skip.
-            reportTestResult(extensionContext, classifyThrowable(t), t);
-            throw t; // Re-throw so JUnit Pioneer can handle retry
+            throw t;
         }
     }
     
@@ -422,30 +391,6 @@ public class M00NExtension implements
         return sanitized.substring(0, Math.min(sanitized.length(), 100));
     }
     
-    /**
-     * Report test result immediately. Used by interceptTestMethod to ensure
-     * each retry attempt is reported, not just the final result.
-     */
-    private void reportTestResult(ExtensionContext context, String status, Throwable error) {
-        try {
-            TestResult testResult = getTestResultSafely(context);
-            if (testResult == null) return;
-            
-            M00NReporter reporter = M00NReporter.getInstance();
-            if (!reporter.isEnabled() || reporter.isCompleted(context.getUniqueId())) return;
-            
-            String suiteName = getSuiteDisplayName(context);
-            String testName = getTestDisplayNameWithCaseIds(context);
-
-            log.debug("[M00NExtension] Reporting test via interceptor: suite='{}', test='{}', status='{}', retry={}",
-                suiteName, testName, status, testResult.getRetry());
-            
-            reporter.completeTest(status, error, context.getUniqueId());
-        } catch (Exception e) {
-            log.warn("[M00NExtension] reportTestResult failed: {}", e.getMessage());
-        }
-    }
-    
     // =========================================================================
     // TestWatcher - Final test status
     // =========================================================================
@@ -461,38 +406,23 @@ public class M00NExtension implements
     }
     
     /**
-     * Decides whether a throwable that ended a test means "skipped" or "failed".
+     * JUnit's ABORTED is a test that gave up, and is skipped. The one exception is an attempt that a
+     * retry extension will repeat: its body failed, and the extension ends it as aborted to keep the
+     * build green. That failure is what makes the test flaky once a later attempt passes.
      *
-     * <p>An abandoned assumption is a skip: {@code Assumptions.assumeTrue(false)} raises
-     * {@code TestAbortedException} with a message beginning "Assumption failed" and no cause.</p>
+     * <p>Package-private and static so it can be tested without an ExtensionContext.</p>
      *
-     * <p>A retry extension is the complication. JUnit Pioneer's {@code @RetryingTest} reports a
-     * failed ATTEMPT the same way - through {@code TestAbortedException} - but wraps the real
-     * failure, so a cause or an unrelated message means the test failed rather than opted out.</p>
-     *
-     * <p>Package-private and static so it can be tested directly, and so the interceptor and the
-     * TestWatcher callbacks share one copy of the rule rather than each carrying its own.</p>
+     * @param retryAttempt whether this is an attempt of a test that a retry extension runs
+     * @param thrown what the body itself threw, or null when it did not get that far
      */
-    static String classifyThrowable(Throwable cause) {
-        if (cause == null) {
-            return "skipped";
-        }
-        if (!(cause instanceof org.opentest4j.TestAbortedException)) {
-            return "failed";
-        }
-        if (cause.getCause() != null) {
-            return "failed";
-        }
-        String message = cause.getMessage();
-        if (message != null && !message.contains("Assumption")) {
-            return "failed";
-        }
-        return "skipped";
+    static String statusOfAborted(boolean retryAttempt, Throwable thrown) {
+        boolean gaveUp = thrown == null || thrown instanceof TestAbortedException;
+        return retryAttempt && !gaveUp ? "failed" : "skipped";
     }
 
     @Override
     public void testAborted(ExtensionContext context, Throwable cause) {
-        completeTest(context, classifyThrowable(cause), cause);
+        completeTest(context, "skipped", cause);
     }
     
     @Override
@@ -521,13 +451,21 @@ public class M00NExtension implements
             if (!reporter.isEnabled()) return;
             
             String key = context.getUniqueId();
-            if (reporter.isCompleted(key)) {
-                log.debug("[M00NExtension] Test already reported by interceptor, skipping TestWatcher callback");
-                return;
+            TestResult result = reporter.getActiveTest(key);
+            if (result == null) {
+                // A constructor or another extension can end a test before our beforeEach is reached.
+                result = startTest(context);
+                if (result == null) return;
             }
             
-            // A constructor or another extension can end a test before our beforeEach is reached.
-            if (reporter.getActiveTest(key) == null && startTest(context) == null) return;
+            Throwable thrown = result.getThrown();
+            boolean retryAttempt = isRetryAttempt(context);
+            if ("skipped".equals(status)) {
+                status = statusOfAborted(retryAttempt, thrown);
+            }
+            if (retryAttempt && thrown != null && error != null && isRetryWrapper(error, thrown)) {
+                error = thrown;
+            }
             
             reporter.completeTest(status, error, key);
         } catch (Exception e) {
@@ -880,6 +818,23 @@ public class M00NExtension implements
 
         log.debug("[M00NExtension] No retry attempt detected (not @RetryingTest), returning 0");
         return 0;
+    }
+
+    /**
+     * True when a retry extension put what the body threw inside a sentence about the attempt. A
+     * teardown that failed after the body only carries it along as suppressed, and stays the error.
+     */
+    private static boolean isRetryWrapper(Throwable error, Throwable thrown) {
+        if (error instanceof MultipleFailuresError attempts) {
+            // The last attempt of JUnit Pioneer lists the failures of all of them.
+            return attempts.getFailures().stream().anyMatch(failure -> failure.getCause() == thrown);
+        }
+        return error instanceof TestAbortedException || error.getCause() == thrown;
+    }
+
+    /** An invocation that a retry extension may repeat. Nothing repeats a plain test, whatever its name. */
+    private boolean isRetryAttempt(ExtensionContext context) {
+        return extractInvocationIndex(context.getUniqueId()) > 0 && getRetryAttemptFromContext(context) > 0;
     }
 
     /**

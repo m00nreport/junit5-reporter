@@ -11,8 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failure that belongs to no test is now a failed result with JUnit's own exception, instead of nothing at all under a launch that said "passed" or "finished". A class whose `@BeforeAll` or `@AfterAll` throws gets `Class setup failed` or `Class teardown failed` beside its tests. A method whose `@MethodSource` throws is reported under its own name, and a global resource that fails to close under the name of the engine.
 - `@TestFactory`: every dynamic test is a result of its own, below the name of the factory, with dynamic containers as levels in between. Steps and attachments made in a dynamic test belong to it. The factory used to be opened as a test that nothing completed, which made every launch with one red and left its dynamic tests out.
 - The status of a launch is JUnit's own verdict. A test that passed on its retry no longer fails the launch, and a failure is never missed: neither one that has no test, nor one in a class the extension does not watch, nor one of two invocations that share a display name.
+- The status of a test is JUnit's own as well. `Assumptions.abort("...")` and JUnit Pioneer's `@ExpectedToFail` are skipped with their reason, and a test whose exception an extension handled is passed. All three used to be failed, in a build that was green. An attempt that `@RetryingTest` repeats stays failed with its error, because that is what makes a test flaky.
 - A test that fails before `@BeforeEach`, for example in the constructor of its class, is reported as failed. It was left out.
 - A JUnit `Launcher` started inside a test no longer closes the run around it.
+
+### Changed
+- A failed test is reported once JUnit has decided, after its `@AfterEach`, the way a passed test always was. Its duration and its steps now include the teardown.
 
 No title of an ordinary test has changed, so its history continues.
 

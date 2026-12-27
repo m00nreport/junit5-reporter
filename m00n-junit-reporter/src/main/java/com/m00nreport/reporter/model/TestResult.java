@@ -53,6 +53,7 @@ public class TestResult {
     // Transient fields (not serialized)
     private transient long startTimeMs;
     private transient int stepIndex = 0;
+    private transient Throwable thrown;
     
     public TestResult() {
         this.testId = UUID.randomUUID().toString();
@@ -182,6 +183,10 @@ public class TestResult {
     public Long getDuration() { return duration; }
     
     public ErrorData getError() { return error; }
+    
+    /** What the body of the test threw, before any other extension had its say. Not reported. */
+    public Throwable getThrown() { return thrown; }
+    public void setThrown(Throwable thrown) { this.thrown = thrown; }
     
     public List<StepData> getSteps() { return steps; }
     

@@ -23,7 +23,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>Responsibilities:</p>
  * <ul>
  *   <li>testPlanExecutionStarted: Start the M00N run with total test count</li>
- *   <li>executionFinished: Report a failure that belongs to no test, such as @BeforeAll</li>
+ *   <li>executionFinished: Report a failure that belongs to no test, such as @BeforeAll, and
+ *       complete the dynamic tests</li>
  *   <li>testPlanExecutionFinished: End the M00N run with final status</li>
  * </ul>
  * 
@@ -95,6 +96,10 @@ public class M00NTestExecutionListener implements TestExecutionListener {
     
     @Override
     public void executionFinished(TestIdentifier identifier, TestExecutionResult result) {
+        if (identifier.isTest() && isDynamic(identifier)) {
+            completeDynamicTest(identifier, result);
+        }
+        
         TestPlan current = plan;
         if (current == null || result.getStatus() != TestExecutionResult.Status.FAILED) return;
         
@@ -105,6 +110,27 @@ public class M00NTestExecutionListener implements TestExecutionListener {
             reportContainer(current, identifier, result.getThrowable().orElse(null));
         } catch (Exception e) {
             log.warn("[M00NReporter] Failed to report '{}': {}", identifier.getDisplayName(), e.getMessage());
+        }
+    }
+    
+    /**
+     * Completes the result that M00NExtension opened for a dynamic test. Whoever owns the run: a
+     * result that was opened has to be closed.
+     */
+    private static void completeDynamicTest(TestIdentifier identifier, TestExecutionResult result) {
+        try {
+            M00NReporter reporter = M00NReporter.getInstance();
+            String key = identifier.getUniqueId();
+            if (reporter.getActiveTest(key) == null) return; // A class the extension does not watch
+            
+            String status = switch (result.getStatus()) {
+                case SUCCESSFUL -> "passed";
+                case ABORTED -> "skipped";
+                case FAILED -> "failed";
+            };
+            reporter.completeTest(status, result.getThrowable().orElse(null), key);
+        } catch (Exception e) {
+            log.warn("[M00NReporter] Failed to complete '{}': {}", identifier.getDisplayName(), e.getMessage());
         }
     }
     
